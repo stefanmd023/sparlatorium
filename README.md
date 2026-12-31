@@ -1,12 +1,34 @@
 # Sparlatorium
 
-A self-hosted, engine-agnostic TTS playground for voice experimentation, multilingual dialogue creation, benchmarking and audio production.
+Self-hosted speech experimentation and multilingual dialogue production, with an engine-agnostic design. Phonon first; OpenAI-compatible TTS and Wyoming supported.
 
-## Development preview
+## What works today
 
-The first runnable build is on the development branch. It includes a voice playground, dynamic discovery, dialogue editor, WAV recordings/mixdown and persisted projects. See [DEVELOPMENT.md](DEVELOPMENT.md) for Docker setup, tests, current scope and limitations.
+- **Playground:** discover models, voices and language capabilities; choose explicit experimental combinations; synthesize, listen, measure and download WAV.
+- **Voice library:** search by language, provider or protocol, audition custom text, instant replay from a bounded session cache, and jump to the Playground.
+- **Dialogue Studio:** manage character profiles and individual voice assignments; edit, reorder and regenerate lines; render a sequential conversation mix.
+- **Optional AI drafting:** connect a local OpenAI-compatible LLM; configure per-character languages using actual discovered TTS voice routes; review, edit and accept multilingual dialogue before synthesis.
+- **Recordings and projects:** persistent SQLite metadata and WAV files, individual/bulk recording deletion, JSON project metadata and plain-script exports.
 
-The [original design](DESIGN.md) remains the product roadmap. The [Blood experiment](experiments/blood-poc/README.md) established the transport implementation; the preview uses Blood for speech transport and a transitional Node web gateway.
+No hardcoded language or voice catalogue; no cloud dependency for normal operation. Existing TTS services remain unchanged.
+
+## Docker / Portainer
+
+Development image: `ghcr.io/stefanmd023/sparlatorium:dev` (Linux amd64, published after tests pass).
+
+- [Portainer deployment and endpoint configuration](DEVELOPMENT.md#deploy-with-portainer-recommended)
+- [Repository source-build Compose](compose.yaml)
+- [Optional local LLM setup](DEVELOPMENT.md#optional-local-llm-drafting)
+
+The default web port is 8090. Configure speech endpoints for your own host; the provided [example](providers.example.json) is not a built-in engine list. Keep the app on a trusted LAN or behind TLS and access protection. Persist `/data` for projects and recordings.
+
+## Architecture and project status
+
+React + TypeScript + Vite frontend; Node 24 web gateway and SQLite; Blood 0.0.27 for real HTTP and Wyoming speech transport; FFmpeg for WAV and sequential mixdown. The Blood experiment passed live transport tests on all three original Phonon instances. The optional local LLM draft flow has automated mock integration coverage; real LLM deployments still require a smoke test.
+
+[Technical design and roadmap](DESIGN.md) · [Development and verification](DEVELOPMENT.md) · [Blood experiment](experiments/blood-poc/README.md)
+
+Development preview, not a stable release. Comparison Lab, advanced timeline, automatic language detection for arbitrary text, native Phonon inference, further export formats, and full native Blood server evaluation remain planned.
 
 ## License
 

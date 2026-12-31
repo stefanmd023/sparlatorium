@@ -7,6 +7,7 @@ import { resolve, join, extname } from 'node:path';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { fileURLToPath } from 'node:url';
+import { createLLM } from './llm.mjs';
 
 const run = promisify(execFile);
 const root = resolve(process.env.DATA_DIR || '/data');
@@ -49,6 +50,7 @@ db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS takes(id TEXT PRIMA
 let providers;
 try { providers = parseConfig(JSON.parse(process.env.SPARLATORIUM_PROVIDERS || await fs.readFile(join(root,'providers.json'),'utf8'))); }
 catch(e) { if(e.code==='ENOENT') providers=[]; else throw e; }
+const llm=createLLM();
 let jobs = 0, deletingRecordings = false, discovery = null, catalog = [];
 const MAX_JOBS = 2;
 async function job(fn) {
@@ -239,6 +241,8 @@ const server=http.createServer(async(req,res)=>{
     const method=req.method;
     if(method==='GET'&&path==='/api/health')return json(res,200,{status:'ok',providers:providers.length,activeJobs:jobs});
     if(method==='GET'&&path==='/api/providers')return json(res,200,await discover());
+    if(method==='GET'&&path==='/api/llm')return json(res,200,await llm.info(catalog.length?catalog:await discover()));
+    if(method==='POST'&&path==='/api/llm/draft')return json(res,200,await llm.draft(catalog.length?catalog:await discover(),await body(req)));
     if(method==='GET'&&path==='/api/takes')return json(res,200,takeRows());
     if(method==='DELETE'&&path==='/api/takes'){
       const input=await body(req);

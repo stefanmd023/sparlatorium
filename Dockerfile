@@ -20,7 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
 WORKDIR /app
 COPY --from=blood-build /sparlatorium-blood-live /usr/local/bin/sparlatorium-blood-live
 COPY --from=web-build /app/dist ./dist
-COPY app/server.mjs ./
+COPY app/server.mjs app/llm.mjs ./
 ENV DATA_DIR=/data PORT=8090 BIND=0.0.0.0
 USER 10001:10001
 EXPOSE 8090
@@ -35,6 +35,6 @@ COPY app/src/audition-cache.ts ./src/audition-cache.ts
 COPY experiments/blood-poc/mock_services.py /mock_services.py
 ENV MOCK_FILE=/mock_services.py BLOOD_PROBE=/usr/local/bin/sparlatorium-blood-live
 USER 10001:10001
-CMD ["node","--test","tests/integration.test.mjs","tests/audition-cache.test.mjs"]
+CMD ["node","--test","tests/integration.test.mjs","tests/audition-cache.test.mjs","tests/llm-routes.test.mjs"]
 
 FROM runtime AS production

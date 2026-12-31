@@ -1,6 +1,6 @@
 # Sparlatorium — development preview
 
-This branch is the first runnable application milestone, building on the Blood proof of concept. It is not a tagged release.
+This branch is the active development preview, building on the Blood proof of concept. It is not a tagged release.
 
 ## Deploy with Portainer (recommended)
 
@@ -35,7 +35,19 @@ docker compose up -d --build
 
 Open `http://<docker-host-LAN-IP>:8090`. Compose uses Linux host networking, so the existing published Phonon ports must be accessible from the Docker host's loopback interface. Change the URLs in providers.json to the actual private IPv4 endpoints if needed, then restart. No production Phonon container is changed. The configuration is read from the file or an optional JSON environment variable SPARLATORIUM_PROVIDERS, which takes precedence. Manual model, voice and language lists can be added as `manualModels`, `manualVoices` and `manualLanguages` arrays. For generic OpenAI-compatible endpoints set `kind: "generic"`; this preview supports unauthenticated private IPv4 HTTP only and expects WAV from generic providers. It does not expose arbitrary URLs in the web API.
 
-The optional environment variable SPARLATORIUM_PASSWORD enables HTTP Basic authentication (username `studio`). Use a private LAN or TLS reverse proxy, never expose directly to the internet. Set SPARLATORIUM_PUBLIC_HOST to the exact externally visible hostname including port if necessary; LAN IPv4 or localhost works without this. No TLS termination is implemented in the app. No API credentials, telemetry or external services are used. The runtime has no compiler; it is non-root and requires only Node, the Blood executable and FFmpeg. Builds fetch pinned Blood and npm dependencies; models are never redistributed.
+The optional environment variable SPARLATORIUM_PASSWORD enables HTTP Basic authentication (username `studio`). Use a private LAN or TLS reverse proxy, never expose directly to the internet. Set SPARLATORIUM_PUBLIC_HOST to the exact externally visible hostname including port if necessary; LAN IPv4 or localhost works without this. No TLS termination is implemented in the app. No telemetry or mandatory external services are used. The optional local LLM may use a server-side bearer key. The runtime has no compiler; it is non-root and requires only Node, the Blood executable and FFmpeg. Builds fetch pinned Blood and npm dependencies; models are never redistributed.
+
+## Optional local LLM drafting
+
+Add these stack environment variables in Portainer (both Compose files forward them):
+
+| Variable | Value |
+| --- | --- |
+| `SPARLATORIUM_LLM_URL` | Local private IPv4 OpenAI-compatible base URL, e.g. `http://192.168.1.50:11434/v1` for Ollama or `http://192.168.1.50:1234/v1` for LM Studio; replace the example address with your actual host |
+| `SPARLATORIUM_LLM_MODEL` | Optional model identifier if discovery is unavailable |
+| `SPARLATORIUM_LLM_API_KEY` | Optional local endpoint bearer key; keep it in stack environment, never in the repository |
+
+Redeploy, open **Dialogue**, add characters and personalities, then open **AI conversation draft**. Choose an LLM model and a concrete voice route for each language each character is allowed to speak. All language choices come from TTS discovery (not LLM claims). Enter the premise and turn count, generate and edit the draft, then append or replace the script. Only generate speech after reviewing. The LLM may return fewer than the requested turns; it cannot invent character IDs or route languages. Spoken language quality is not automatically verified. Requests have a 90-second draft timeout; only one draft runs at a time. No audio is generated or saved during drafting; save the project to retain accepted lines and selected language routes.
 
 ## Implemented
 
@@ -43,6 +55,7 @@ The optional environment variable SPARLATORIUM_PASSWORD enables HTTP Basic authe
 - Dynamic model selection; language and voice lists with experimental freeform overrides. OpenAI voice languages are hints from same-named Wyoming voices on the same configured instance, not proof of identity.
 - Synthesis through the tested native Blood executable (HTTP streaming and Wyoming binary frames). Audio is buffered/exported as normalized PCM WAV 24 kHz mono; the UI plays completed recordings. Timing includes transport overhead; not benchmark-grade native inference time.
 - Dialogue cast, per-line override, reorder/remove, regenerate, stale detection, sequence mixdown, saved project JSON and plain text script export. Original takes and generated mixes remain discoverable as independent WAV recordings. Dialogue projects persist in SQLite alongside recording metadata and filesystem audio.
+- Optional local OpenAI-compatible LLM drafting with advertised TTS language/voice routes, character personalities, editable drafts and server-side assignment of synthesis settings. Mocked multilingual drafting and invalid ID/language rejection tested.
 - Searchable voice library with dynamic advertised-language, provider and protocol filters. Click a voice card to audition custom text (temporary WAV; never added to recording history). Repeated auditions with identical provider, protocol, model, voice, language, and sentence use a browser-memory LRU cache (64 MiB, at most 512 entries). Editing the audition sentence, refreshing provider discovery, or reloading the page clears it; outdated in-flight audio is discarded. No audition files persist on disk; use the separate ↗ action to open that voice in the Playground. Model languages are distinct from voice language tags. History, diagnostics and manual host-managed provider configuration. SQLite state and WAV survive container replacement. Backup /data while stopped. Individual and bulk recording deletion remove WAV files and clear corresponding takes in saved dialogues; scripts and character profiles are preserved. Deletion is blocked while audio generation is running.
 - Job bounds: two generation slots, 4,096 characters/request, 32 MiB transfer cap, 85s Blood timeout, 180s decoded duration, at most 50 mix inputs, 1,000 retained recordings. Generation is sequential per dialogue batch. Discovery can be refreshed; provider errors are visible. Failed batches preserve already-created takes.
 
@@ -50,7 +63,7 @@ The optional environment variable SPARLATORIUM_PASSWORD enables HTTP Basic authe
 
 Blood 0.0.27 performs the core protocol transport. A thin Node 24 gateway supplies the HTTP application server, data validation, SQLite persistence, process supervision and FFmpeg orchestration. This is a deliberate transitional decision: the new Blood server APIs are pre-alpha and not validated by the live experiment. We have **not** claimed that the entire web backend runs in Blood; migration of the gateway to native Blood should be a separate decision after server/concurrency/security validation. The retained experiment remains independently runnable. The React/TypeScript frontend is bundled locally without CDN dependencies.
 
-Current limits: no live browser audio streaming, no cancellation UI, no automatic language routing/detection, no generic TLS/authenticated provider, no in-browser provider administration, no compare matrix, no LLM drafting, no native model worker, no advanced timeline or portable ZIP project import, no MP3/FLAC/stem export. These are future milestones, not inert controls. Project JSON export includes script/take metadata, not audio bytes. Download WAVs separately. Native rate/instructions controls are not exposed because they are not validated on these Phonon endpoints.
+Current limits: no live browser audio streaming, no cancellation UI, no automatic language detection/routing for arbitrary text, no generic TLS/authenticated provider, no in-browser provider administration, no compare matrix, no native model worker, no advanced timeline or portable ZIP project import, no MP3/FLAC/stem export. These are future milestones, not inert controls. Project JSON export includes script/take metadata, not audio bytes. Download WAVs separately. Native rate/instructions controls are not exposed because they are not validated on these Phonon endpoints.
 
 ## Verification
 
@@ -61,6 +74,6 @@ docker build --target test -t sparlatorium-test .
 docker run --rm --network none sparlatorium-test
 ```
 
-The test checks discovery, binary synthesis, WAV playback data, mixing, project/recording restart persistence, multilingual discovery, ephemeral voice previews, single and bulk deletion with project-reference cleanup, invalid providers/languages and cross-origin rejection. CI builds the test and production images. The first live protocol test succeeded on all 48 checks against the three real Phonon instances, independently of this web app. Web app live integration and final deployment need Stefan's smoke test.
+The test checks discovery, binary synthesis, WAV playback data, mixing, project/recording restart persistence, multilingual discovery, ephemeral voice previews, single and bulk deletion with project-reference cleanup, invalid providers/languages, cross-origin rejection, local mock LLM discovery and multilingual validated draft routing (without generating audio). CI builds the test and production images. The first live protocol test succeeded on all 48 checks against the three real Phonon instances, independently of this web app. Web app live integration and local Ollama/LM Studio drafting need Stefan's smoke test.
 
 Audition cache unit tests also cover exact cache-key identity, repeated clicks, invalidation of in-flight renders, failed render recovery, and bounded least-recently-used eviction.

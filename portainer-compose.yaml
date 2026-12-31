@@ -6,6 +6,10 @@ services:
     environment:
       PORT: "8090"
       SPARLATORIUM_PASSWORD: ${SPARLATORIUM_PASSWORD:-}
+      SPARLATORIUM_PUBLIC_HOST: ${SPARLATORIUM_PUBLIC_HOST:-}
+      SPARLATORIUM_LLM_URL: ${SPARLATORIUM_LLM_URL:-}
+      SPARLATORIUM_LLM_MODEL: ${SPARLATORIUM_LLM_MODEL:-}
+      SPARLATORIUM_LLM_API_KEY: ${SPARLATORIUM_LLM_API_KEY:-}
       SPARLATORIUM_PROVIDERS: >-
         [
           {"id":"phonon","name":"Phonon","kind":"phonon","openai":"http://127.0.0.1:8581/v1","wyoming":"127.0.0.1:10201"},

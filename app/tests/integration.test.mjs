@@ -5,6 +5,7 @@ import {promises as fs} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {once} from 'node:events';
+import {createServer} from 'node:http';
 
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function ready(url){for(let i=0;i<80;i++){try{const r=await fetch(url);if(r.ok)return;}catch{}await sleep(100)}throw Error('server not ready '+url)}
@@ -15,10 +16,31 @@ const probe=process.env.BLOOD_PROBE||resolve('../blood-eval/poc/sparlatorium-blo
 const config=[{id:'fixture',name:'Fixture',kind:'phonon',openai:'http://127.0.0.1:18765/v1',wyoming:'127.0.0.1:18766',manualVoices:['default']}];
 const port=18767;
 const base='http://127.0.0.1:'+port;
-function server(){return spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:String(port),BIND:'127.0.0.1',DATA_DIR:data,BLOOD_PROBE:probe,SPARLATORIUM_PROVIDERS:JSON.stringify(config),SPARLATORIUM_PASSWORD:''},stdio:'inherit'})}
+function server(){return spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:String(port),BIND:'127.0.0.1',DATA_DIR:data,BLOOD_PROBE:probe,SPARLATORIUM_PROVIDERS:JSON.stringify(config),SPARLATORIUM_PASSWORD:'',SPARLATORIUM_LLM_URL:'http://127.0.0.1:18768/v1',SPARLATORIUM_LLM_MODEL:'',SPARLATORIUM_LLM_API_KEY:'test-secret'},stdio:'inherit'})}
 async function request(path,method='GET',body){const r=await fetch(base+path,{method,headers:method==='GET'?{}:{'Content-Type':'application/json','X-Sparlatorium':'1'},...(body?{body:JSON.stringify(body)}:{})});const value=await r.json();return {status:r.status,value}}
 test('real Blood transport through web gateway, exports, persistence and access checks',async()=>{
- const mock=spawn('python3',[mockFile],{stdio:'inherit',env:{...process.env,MOCK_MULTILINGUAL:'1'}});let app;
+ const mock=spawn('python3',[mockFile],{stdio:'inherit',env:{...process.env,MOCK_MULTILINGUAL:'1'}});let app, calls=0;
+ const mockLLM=createServer(async(req,res)=>{
+  res.setHeader('Content-Type','application/json');
+  if(req.headers.authorization!=='Bearer test-secret'){res.writeHead(401);res.end('{}');return;}
+  if(req.url==='/v1/models'){res.end(JSON.stringify({data:[{id:'story-model'}]}));return;}
+  if(req.url!=='/v1/chat/completions'){res.writeHead(404);res.end('{}');return;}
+  calls++;
+  const chunks=[];for await(const chunk of req)chunks.push(chunk);
+  const payload=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  const prompt=JSON.parse(payload.messages[1].content);
+  assert.equal(payload.model,'story-model');assert.equal(payload.stream,false);
+  assert.ok(!JSON.stringify(prompt).includes('test-secret'));
+  assert.ok(!JSON.stringify(prompt).includes('127.0.0.1'));
+  assert.ok(!Object.hasOwn(prompt.characters[0],'routes'));
+  const lines=Array.from({length:prompt.turns},(_,i)=>{
+    const c=prompt.characters[i%prompt.characters.length];return {character_id:c.id,language:c.languages[0],text:'test'};
+  });
+  if(prompt.premise==='invalid language')lines[0].language='not-selected';
+  if(prompt.premise==='invalid character')lines[0].character_id='invented';
+  res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({lines})}}]}));
+ });
+ await new Promise(resolve=>mockLLM.listen(18768,'127.0.0.1',resolve));
  try{
   await ready('http://127.0.0.1:18765/health');app=server();await ready(base+'/api/health');
   const page=await fetch(base+'/');assert.equal(page.status,200);assert.match(await page.text(),/Sparlatorium/);
@@ -27,6 +49,21 @@ test('real Blood transport through web gateway, exports, persistence and access 
   assert.deepEqual(c.value[0].openai.voices.find(v=>v.name==='Korean Voice').languages,['ko']);
   assert.deepEqual(c.value[0].wyoming.voices.find(v=>v.name==='Korean Voice').languages,['ko']);
   assert.deepEqual(c.value[0].openai.models.find(m=>m.id==='demo-it').languages,['it']);
+  const llm=await request('/api/llm');assert.equal(llm.status,200);assert.equal(llm.value.configured,true);assert.deepEqual(llm.value.models,['story-model']);
+  assert.deepEqual([...new Set(llm.value.routes.map(r=>r.language))].sort(),['en','it','ko']);
+  const italian=llm.value.routes.find(r=>r.language==='it'&&r.settings.protocol==='openai'&&r.settings.voice==='Italian Voice');
+  const korean=llm.value.routes.find(r=>r.language==='ko'&&r.settings.protocol==='openai'&&r.settings.voice==='Korean Voice');
+  assert.equal(italian.settings.model,'demo-it');assert.equal(korean.settings.model,'demo-ko');
+  const plan={model:'story-model',topic:'Friendly conversation',turns:2,characters:[{id:'one',name:'Speaker One',personality:'Curious',routes:[italian.id]},{id:'two',name:'Speaker Two',routes:[korean.id]}]};
+  const draft=await request('/api/llm/draft','POST',plan);
+  assert.equal(draft.status,200,JSON.stringify(draft.value));assert.equal(draft.value.lines.length,2);
+  assert.deepEqual(draft.value.lines.map(l=>[l.character,l.language,l.override.model,l.override.voice]),[['one','it','demo-it','Italian Voice'],['two','ko','demo-ko','Korean Voice']]);
+  assert.equal((await request('/api/takes')).value.length,0);
+  assert.equal((await request('/api/llm/draft','POST',{...plan,topic:'invalid language'})).status,502);
+  assert.equal((await request('/api/llm/draft','POST',{...plan,topic:'invalid character'})).status,502);
+  const before=calls;
+  assert.equal((await request('/api/llm/draft','POST',{...plan,characters:[{id:'one',name:'One',routes:['invented-route']}]})).status,400);
+  assert.equal(calls,before);
   const good={provider:'fixture',protocol:'openai',model:'demo',voice:'default',language:'en',text:'test',experimental:false};
   const invalid=await request('/api/speech','POST',{...good,provider:'not-configured'});assert.equal(invalid.status,400);
   const badLang=await request('/api/speech','POST',{...good,language:'it'});assert.equal(badLang.status,400);
@@ -57,5 +94,5 @@ test('real Blood transport through web gateway, exports, persistence and access 
   await stop(app);app=server();await ready(base+'/api/health');
   assert.equal((await request('/api/takes')).value.length,0);assert.equal((await request('/api/projects')).value[0].lines.length,2);
 
- }finally{if(app)await stop(app);await stop(mock);await fs.rm(data,{recursive:true,force:true})}
+ }finally{if(app)await stop(app);await stop(mock);mockLLM.closeAllConnections();await new Promise(r=>mockLLM.close(r));await fs.rm(data,{recursive:true,force:true})}
 });

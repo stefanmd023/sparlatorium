@@ -1,6 +1,6 @@
 # Sparlatorium — Technical Design
 
-**Status:** Proposed architecture, approved product direction; implementation not started.  
+**Status:** Active development preview. Implemented capabilities and remaining roadmap are distinguished below.  
 **Date:** 2026-12-31
 
 ## 1. Goals and principles
@@ -26,7 +26,7 @@ Sparlatorium is a self-hosted, engine-agnostic speech experimentation and audio 
 | Projects | Saved recordings, scripts, revisions, import/export |
 | Settings | Providers, LLM connections, storage, defaults, diagnostics |
 
-Neutral light/dark theme, responsive layout, accessible keyboard interactions. Application chrome is initially English; synthesis languages derive from language tags and provider data, not a fixed flag selector.
+The current responsive dark workbench is implemented; light theme, expanded accessibility review, and advanced timeline remain planned. Application chrome is initially English; synthesis languages derive from language tags and provider data, not a fixed flag selector.
 
 ### Playground
 
@@ -81,13 +81,14 @@ Metrics: request-to-first-audio latency when observable, end-to-end generation t
 
 ```mermaid
 flowchart TD
-    UI[React web UI] --> API[FastAPI application]
+    UI[React web UI] --> API[Node 24 web gateway]
     API --> DB[(SQLite metadata)]
     API --> FS[(Persistent assets)]
     API --> JOB[Bounded generation jobs]
-    JOB --> ROUTE[Language router and adapter registry]
-    ROUTE --> HTTP[OpenAI-compatible TTS adapter]
-    ROUTE --> WY[Wyoming adapter]
+    JOB --> ROUTE[Validated route and adapter selection]
+    ROUTE --> BLOOD[Blood 0.0.27 speech transport]
+    BLOOD --> HTTP[OpenAI-compatible TTS adapter]
+    BLOOD --> WY[Wyoming adapter]
     HTTP --> PH[Phonon extension]
     ROUTE --> NAT[Optional native adapter]
     NAT --> NW[Native Phonon worker]
@@ -98,13 +99,13 @@ flowchart TD
     API --> LLM[Optional configured LLM]
 ```
 
-Proposed stack:
-- React + TypeScript + Vite; accessible components, native browser playback, waveform visualization.
-- Python + FastAPI, async HTTP and Wyoming clients, validated typed request/response models and bounded background jobs.
-- SQLite with migrations and filesystem audio assets. No mandatory Redis or external database.
-- FFmpeg for decoding, conversion, mixing, loudness normalization and exporting; preserve raw audio, normalize working PCM format before mixing.
+Implemented stack and planned extensions:
+- React + TypeScript + Vite; responsive UI, browser WAV playback, voice auditions with bounded in-memory caching. Waveform/timeline visualization remains planned.
+- Blood 0.0.27 for the actual OpenAI HTTP and Wyoming binary protocol transport, invoked by a non-root Node 24 gateway. Node handles HTTP serving, validation, SQLite, FFmpeg orchestration and optional local LLM requests. Blood's pre-alpha native application server is a separate future evaluation, not an implemented migration.
+- SQLite (built-in Node SQLite API) and filesystem WAV assets. Formal migrations/backup tooling remain future work; no mandatory Redis or external database.
+- FFmpeg decodes to 24 kHz mono PCM WAV and concatenates mixes. Raw-source retention, loudness normalization, richer mixing and additional export formats are planned.
 - Multi-stage Docker build; frontend served by backend on same origin, optional separately built native worker.
-- GitHub Actions for lint, type checks, tests, Docker builds and tagged GHCR releases: proposed `ghcr.io/stefanmd023/sparlatorium`.
+- GitHub Actions runs type checking and integration/unit tests, builds the Linux amd64 Docker image and publishes tested development tags to `ghcr.io/stefanmd023/sparlatorium`. Stable tagged releases and multi-platform CI remain planned.
 
 Pin tested dependency versions; review licenses before selecting dependencies. CPU-first; amd64/arm64 builds where supported. Exact UI and waveform libraries and native runtime package are implementation decisions.
 
@@ -112,7 +113,7 @@ Pin tested dependency versions; review licenses before selecting dependencies. C
 
 A provider is a logical user-configured engine/instance, with one or more protocol connections. A connection is an HTTP base URL, Wyoming TCP host/port or native worker URL. A model and voice use stable scoped identities and provider identifiers, not globally unique display names. Capabilities carry provenance: discovered, adapter-defined, manually configured, experimental or unknown.
 
-Add/edit/remove providers without restart. Refresh discovery independently; two protocols on one provider need not offer identical settings or voices. Offline providers must not make saved projects unreadable.
+Current: administrator-managed provider configuration from a mounted JSON file or environment at startup. In-browser add/edit/remove without restart is planned. Refresh discovery independently; two protocols on one provider need not offer identical settings or voices. Offline providers must not make saved projects unreadable.
 
 Adapter interface:
 - `probe(connection)`: status, version if observable, diagnostics and capability metadata.
@@ -172,11 +173,32 @@ Separate worker deployed via optional Compose profile. No worker, GPU, downloads
 
 ## 7. Optional LLM script assistant
 
-One or more configurable OpenAI-compatible chat endpoints, model, optional credentials, timeout and supported generation parameters. Initial focus: local Ollama/LM Studio. No LLM required for manual scripts.
+**Implemented in the development preview:** one administrator-configured local OpenAI-compatible chat endpoint (Ollama, LM Studio, compatible services). Configure `SPARLATORIUM_LLM_URL` (private IPv4 HTTP base ending in `/v1`), optional `SPARLATORIUM_LLM_MODEL` (manual fallback), and optional `SPARLATORIUM_LLM_API_KEY` (server-side bearer token). If disabled or unreachable, manual scripts continue to work. Candidate LLM models are discovered via GET /models. In-browser endpoint administration, multiple LLM profiles, authenticated HTTPS, and additional generation controls remain planned.
 
-Validated structured output contract: title, stable character IDs, ordered lines, text, optional language tag and pacing/stage hints. LLM generates draft content only; it cannot select arbitrary URLs, CLI flags, file paths or call TTS. Constrain output to existing characters or require approval for new ones. Reject/repair invalid output, preserve raw response only if explicitly enabled, allow every line to be edited before synthesis.
+### Implemented drafting workflow
 
-Controls: topic, premise, cast/personality, context, languages, tone/humour, desired turn count, duration estimate, instructions, continue/rewrite/expand selected dialogue. Never transmit provider credentials or repository source code automatically. The source license applies independently of user-originated dialogue content.
+```text
+Dialogue Studio / Cast
+  Character profile (name, personality, default voice)
+AI conversation draft
+  LLM model [discovered]        Turns [2–30]
+  Premise, tone, humour and instructions [editable text]
+  Available languages [discovered model/voice routes]
+  Speaker A: language → exact provider / protocol / model / voice
+  Speaker B: language → exact provider / protocol / model / voice
+  Generate draft → Review editable lines → Append or replace script
+Script
+  Each accepted line retains its explicit voice route
+  Generate missing/stale lines → Review takes → Render sequence
+```
+
+- OpenAI routes come from discovered or administrator-configured model languages with compatible voice metadata. Unknown voice-language metadata remains explicitly labeled. Generic OpenAI language overrides are not invented. Wyoming-only routes derive from the voice language metadata; a paired Phonon checkpoint's declared model languages constrain its automatic Wyoming routes.
+- Every character has one explicit allowed route per selected language. A current profile is preselected only when it exactly matches a unique route; names that happen to match across providers are not silently mapped. The union of these routes supplies draft language options; no hardcoded language list. Single-language drafts, different languages per character, and code-switching between lines use the same flow.
+- The LLM receives only the premise, desired turns, character IDs, names, personalities and allowed language tags. It never receives TTS URLs, credentials or arbitrary execution controls. The server validates a JSON response `{"lines":[{"character_id":"existing-id","language":"allowed-tag","text":"spoken text"}]}`, then resolves the selected route itself. Invalid IDs/languages, malformed JSON and oversized outputs are rejected rather than silently rerouted. Language tags are not a guarantee of speech intelligibility or automatic verification of the generated text.
+- The returned draft is editable and not persisted until accepted and the project saved. Append or explicitly confirm replacement of existing script lines. No automatic TTS or audio generation occurs during drafting. An LLM can use fewer turns than requested if its structured output is otherwise valid; empty/oversized drafts are rejected.
+- One active draft, bounded input/response sizes and 90-second generation timeout; prompts and raw responses are not stored separately. Only accepted character settings and lines enter project persistence. Experimental out-of-catalogue language combinations remain a manual Playground workflow in this version.
+
+Planned: continuation/rewrite/expand selected dialogue, automatic language detection and editable routing for arbitrary text, optional richer stage directions and pacing, duration estimate, model-specific generation controls, multiple configured LLM connections. Never transmit provider credentials or repository source code automatically.
 
 ## 8. Persistence and reproducibility
 
@@ -214,11 +236,13 @@ Import versioned project ZIP/JSON with schema validation, safe filenames, asset 
 
 One main Docker service, optional native worker in a Compose profile. Main service configurable LAN-published web port (8090 proposed), persistent bind mount or volume at /data, LAN or shared Docker network access, non-root execution, health check, configurable CPU/memory and job limits. Native worker stays on private container network, without a public port. Ready status must not require every configured provider online.
 
-Target trusted home/LAN users. Do not expose unauthenticated inference or application publicly. Provide optional access protection suitable for reverse proxy deployment; protect configuration and generation endpoints from unauthorized clients. Backend proxies only registered administrator-configured upstream endpoints, not arbitrary request URLs. Constrain schemes, host/port, redirect and DNS behavior; guard against cloud metadata/file access and unrelated credentials while allowing deliberate LAN endpoints. Keep credentials server-side with restrictive permissions or environment/secret-file references; redact logs. Same-origin APIs and appropriate CSRF protection for state changes. Validate uploads/downloads and archives; bound resource use. No telemetry or mandatory external internet.
+Target trusted home/LAN users. The optional local LLM is administrator-configured, accepts only the configured private IPv4 HTTP base URL, rejects redirects, bounds response size and runs with a server-side optional bearer credential. Do not expose unauthenticated inference or application publicly. Provide optional access protection suitable for reverse proxy deployment; protect configuration and generation endpoints from unauthorized clients. Backend proxies only registered administrator-configured upstream endpoints, not arbitrary request URLs. Constrain schemes, host/port, redirect and DNS behavior; guard against cloud metadata/file access and unrelated credentials while allowing deliberate LAN endpoints. Keep credentials server-side with restrictive permissions or environment/secret-file references; redact logs. Same-origin APIs and appropriate CSRF protection for state changes. Validate uploads/downloads and archives; bound resource use. No telemetry or mandatory external internet.
 
 Review dependency licensing before distribution, especially FFmpeg build flags, native runtime and optional model assets. Do not redistribute restricted/gated models merely because they are locally mounted.
 
 ## 11. Implementation sequence and acceptance gates
+
+**Current status:** M1 core playground and M2 HTTP/Wyoming discovery/synthesis are implemented and have passed live Phonon protocol probes. M3 basic dialogue/project/WAV workflow and constrained LLM drafting are implemented; the native browser/real local LLM integration still needs live smoke tests. Comparison lab, favorites, arbitrary text routing, advanced timeline, native model worker and portable exports remain planned. M5 development Docker CI/GHCR publishing is working; production hardening and tagged releases remain open.
 
 Documentation-first. Each milestone delivers tested functionality and does not advertise unimplemented options.
 
@@ -234,8 +258,8 @@ Documentation-first. Each milestone delivers tested functionality and does not a
 
 ## 12. Open decisions
 
-- Exact frontend component/waveform library and dependencies following compatibility/licensing review.
-- Actual endpoint hostnames/container ports and live Phonon versions/metadata in the deployment.
+- Waveform/advanced timeline library and dependency review (React/TypeScript/Vite are already in use).
+- Additional deployments and endpoints; Stefan's three Phonon 0.10.2 instances passed live HTTP/Wyoming transport probes.
 - Native worker implementation and model path conventions based on upstream capabilities and host resources.
 - Default job limits, retention and authentication configuration before release.
 - Verify language override behavior and voice portability experimentally, not by assumption.
