@@ -1,5 +1,7 @@
 """Loopback-only mock HTTP and Wyoming TTS fixtures."""
-import http.server, json, socketserver, threading, time
+import http.server, json, os, socketserver, threading, time
+
+MULTILINGUAL = os.environ.get("MOCK_MULTILINGUAL") == "1"
 
 class HTTP(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
@@ -8,6 +10,10 @@ class HTTP(http.server.BaseHTTPRequestHandler):
             self.send_error(404)
             return
         value = {'/health': {'status': 'ok'}, '/v1/models': {'data': [{'id': 'demo', 'languages': ['en']}]}, '/v1/audio/voices': {'voices': ['demo'], 'aliases': {}}}[self.path]
+        if MULTILINGUAL and self.path == '/v1/models':
+            value['data'] += [{'id': 'demo-it', 'languages': ['it']}, {'id': 'demo-ko', 'languages': ['ko']}]
+        if MULTILINGUAL and self.path == '/v1/audio/voices':
+            value['voices'] += ['Italian Voice', 'Korean Voice']
         body = json.dumps(value).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
@@ -34,7 +40,11 @@ class Wyoming(socketserver.StreamRequestHandler):
         self.connection.settimeout(3)
         header = json.loads(self.rfile.readline())
         if header['type'] == 'describe':
-            self.wfile.write(b'{"type":"info","data":{"tts":[]}}\n')
+            if MULTILINGUAL:
+                voices = [{"name": "demo", "languages": ["en"]}, {"name": "Italian Voice", "languages": ["it"]}, {"name": "Korean Voice", "languages": ["ko"]}]
+                self.wfile.write((json.dumps({"type": "info", "data": {"tts": [{"name": "Fixture", "voices": voices}]}}) + "\n").encode())
+            else:
+                self.wfile.write(b'{"type":"info","data":{"tts":[]}}\n')
             self.wfile.flush()
             return
         assert header['type'] == 'synthesize'

@@ -49,9 +49,10 @@ db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS takes(id TEXT PRIMA
 let providers;
 try { providers = parseConfig(JSON.parse(process.env.SPARLATORIUM_PROVIDERS || await fs.readFile(join(root,'providers.json'),'utf8'))); }
 catch(e) { if(e.code==='ENOENT') providers=[]; else throw e; }
-let jobs = 0, discovery = null, catalog = [];
+let jobs = 0, deletingRecordings = false, discovery = null, catalog = [];
 const MAX_JOBS = 2;
 async function job(fn) {
+  if (deletingRecordings) throw err(409,'Recordings are being deleted. Try again shortly.');
   if (jobs >= MAX_JOBS) throw err(429,'Generation slots are busy. Try again shortly.');
   jobs++;
   try { return await fn(); } finally { jobs--; }
@@ -117,7 +118,7 @@ async function saveTake(id,meta,source) {
   try{db.prepare('INSERT INTO takes VALUES(?,?,?)').run(id,made.created,JSON.stringify(made));}catch(e){await fs.unlink(join(root,'assets',id+'.wav'));throw e;}
   return made;
 }
-async function synthesize(input) {
+async function synthesize(input, preview=false) {
   const r=validateSpeech(input);
   return job(()=>temp(async d=>{
     const pcm=join(d,'audio.raw'), wav=join(d,'audio.wav'), req=join(d,'request.json');
@@ -149,8 +150,51 @@ async function synthesize(input) {
     if(!Number.isFinite(Number(duration.trim()))||Number(duration.trim())<=0||Number(duration.trim())>180)throw err(502,'Invalid audio duration or 180-second limit exceeded.');
     const ms=Number(stdout.match(/(\d+) ms\s*$/m)?.[1]||0);
     const elapsed=Number(stdout.match(/, (\d+) ms\s*$/m)?.[1]||0);
+    // Auditions are temporary and do not consume recording slots or create project assets.
+    if(preview){
+      const stat=await fs.stat(wav);
+      if(stat.size<44||stat.size>32*1024*1024)throw err(502,'Invalid or oversized preview audio.');
+      return fs.readFile(wav);
+    }
     return saveTake(randomUUID(),{type:'speech',provider:r.p.id,protocol:r.protocol,model:r.model,voice:r.voice,language:r.language,experimental:r.experimental,text:r.text,request:body,duration:Number(duration.trim()),firstAudioMs:ms,elapsedMs:elapsed,transport:stdout.trim()},wav);
   }));
+}
+// A project contains a copy of take metadata. Remove only those references,
+// preserving character profiles, script lines, and all unrelated project data.
+function stripMissingTakes(project, deleted=null) {
+  if(!Array.isArray(project.lines))return false;
+  let changed=false;
+  for(const line of project.lines){
+    if(!line||typeof line!=='object'||!line.take?.id)continue;
+    const gone=!idOK(line.take.id)||(deleted?deleted.has(line.take.id):!db.prepare('SELECT 1 FROM takes WHERE id=?').get(line.take.id));
+    if(gone){delete line.take;delete line.fingerprint;changed=true;}
+  }
+  return changed;
+}
+async function deleteRecordings(ids) {
+  if(jobs||deletingRecordings)throw err(409,'Wait for active generation or deletion to finish.');
+  deletingRecordings=true;
+  const removed=[],failed=[];
+  try {
+    for(const id of ids){
+      if(!idOK(id)){failed.push(id);continue;}
+      try {await fs.rm(join(root,'assets',id+'.wav'),{force:true});removed.push(id);}
+      catch {failed.push(id);}
+    }
+    const deleted=new Set(removed);
+    db.exec('BEGIN IMMEDIATE');
+    try{
+      const remove=db.prepare('DELETE FROM takes WHERE id=?');
+      for(const id of removed)remove.run(id);
+      const update=db.prepare('UPDATE projects SET updated=?,data=? WHERE id=?');
+      for(const row of db.prepare('SELECT id,data FROM projects').all()){
+        const project=JSON.parse(row.data);
+        if(stripMissingTakes(project,deleted))update.run(new Date().toISOString(),JSON.stringify(project),row.id);
+      }
+      db.exec('COMMIT');
+    }catch(e){db.exec('ROLLBACK');throw e;}
+    return {deleted:removed.length,failed:failed.length,removed};
+  }finally{deletingRecordings=false;}
 }
 async function mix(input) {
   const ids=input?.ids;
@@ -196,12 +240,23 @@ const server=http.createServer(async(req,res)=>{
     if(method==='GET'&&path==='/api/health')return json(res,200,{status:'ok',providers:providers.length,activeJobs:jobs});
     if(method==='GET'&&path==='/api/providers')return json(res,200,await discover());
     if(method==='GET'&&path==='/api/takes')return json(res,200,takeRows());
+    if(method==='DELETE'&&path==='/api/takes'){
+      const input=await body(req);
+      if(input?.confirm!==true)throw err(400,'Explicit confirmation required to delete all recordings.');
+      return json(res,200,await deleteRecordings(db.prepare('SELECT id FROM takes').all().map(row=>row.id)));
+    }
+    if(method==='POST'&&path==='/api/preview'){
+      const audio=await synthesize(await body(req),true);
+      res.writeHead(200,{'Content-Type':'audio/wav','Content-Length':audio.length,'Cache-Control':'no-store'});
+      res.end(audio);return;
+    }
     if(method==='POST'&&path==='/api/speech')return json(res,201,await synthesize(await body(req)));
     if(method==='POST'&&path==='/api/mix')return json(res,201,await mix(await body(req)));
     if(method==='GET'&&path==='/api/projects')return json(res,200,db.prepare('SELECT data FROM projects ORDER BY updated DESC').all().map(r=>JSON.parse(r.data)));
     if(method==='POST'&&path==='/api/projects'){
       const p=await body(req);
       if(!p||!idOK(p.id)||typeof p.title!=='string'||p.title.length>200||!Array.isArray(p.lines)||p.lines.length>50||!Array.isArray(p.characters)||p.characters.length>30)throw err(400,'Invalid project.');
+      stripMissingTakes(p);
       db.prepare('INSERT INTO projects VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,data=excluded.data').run(p.id,new Date().toISOString(),JSON.stringify(p));
       return json(res,200,{saved:true});
     }
@@ -219,7 +274,7 @@ const server=http.createServer(async(req,res)=>{
       res.writeHead(200,{...headers,'Content-Length':s.size});createReadStream(f).pipe(res);return;
     }
     if(match&&method==='DELETE'&&!match[2]){
-      const t=getTake(match[1]);db.prepare('DELETE FROM takes WHERE id=?').run(t.id);await fs.rm(join(root,'assets',t.id+'.wav'),{force:true});return json(res,200,{deleted:true});
+      const t=getTake(match[1]);return json(res,200,await deleteRecordings([t.id]));
     }
     if(path.startsWith('/api/'))throw err(404,'Route not found.');
     if(method!=='GET')throw err(405,'Method not allowed.');
