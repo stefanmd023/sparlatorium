@@ -1,0 +1,8 @@
+.cache/
+.blood/
+fixture.pcm
+fixture.wav
+fixture.sqlite*
+__pycache__/
+
+sparlatorium-blood-poc
