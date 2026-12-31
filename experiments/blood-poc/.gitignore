@@ -6,3 +6,6 @@ fixture.sqlite*
 __pycache__/
 
 sparlatorium-blood-poc
+
+sparlatorium-blood-live
+probe-*/
