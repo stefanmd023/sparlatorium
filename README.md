@@ -1,9 +1,12 @@
 # Sparlatorium
+
 A self-hosted, engine-agnostic TTS playground for voice experimentation, multilingual dialogue creation, benchmarking and audio production.
 
-## Design
+## Development preview
 
-The proposed technical architecture, capabilities, deployment and implementation milestones are documented in [DESIGN.md](DESIGN.md). The project is currently in the design phase.
+The first runnable build is on the development branch. It includes a voice playground, dynamic discovery, dialogue editor, WAV recordings/mixdown and persisted projects. See [DEVELOPMENT.md](DEVELOPMENT.md) for Docker setup, tests, current scope and limitations.
+
+The [original design](DESIGN.md) remains the product roadmap. The [Blood experiment](experiments/blood-poc/README.md) established the transport implementation; the preview uses Blood for speech transport and a transitional Node web gateway.
 
 ## License
 

@@ -1,0 +1,11 @@
+.git
+**/node_modules
+**/dist
+**/__pycache__
+**/.cache
+**/.blood
+**/fixture.*
+**/sparlatorium-blood-poc
+**/sparlatorium-blood-live
+.env
+data

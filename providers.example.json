@@ -1,0 +1,5 @@
+[
+  {"id":"phonon","name":"Phonon","kind":"phonon","openai":"http://127.0.0.1:8581/v1","wyoming":"127.0.0.1:10201"},
+  {"id":"phononIT","name":"Phonon IT","kind":"phonon","openai":"http://127.0.0.1:8582/v1","wyoming":"127.0.0.1:10202"},
+  {"id":"phononKO","name":"Phonon KO","kind":"phonon","openai":"http://127.0.0.1:8583/v1","wyoming":"127.0.0.1:10203"}
+]

@@ -1,0 +1,17 @@
+services:
+  sparlatorium:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    network_mode: host
+    environment:
+      PORT: "8090"
+      SPARLATORIUM_PASSWORD: ${SPARLATORIUM_PASSWORD:-}
+      SPARLATORIUM_PUBLIC_HOST: ${SPARLATORIUM_PUBLIC_HOST:-}
+    volumes:
+      - /data/sparlatorium:/data
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
