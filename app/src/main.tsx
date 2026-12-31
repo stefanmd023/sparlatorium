@@ -1,6 +1,7 @@
 import React, {useEffect,useState,useRef} from 'react';
 import {createRoot} from 'react-dom/client';
 import './style.css';
+import { AuditionCache, auditionKey } from './audition-cache';
 
 type Voice={name:string,languages:string[],source:string};
 type Model={id:string,languages:string[],source:string};
@@ -64,12 +65,21 @@ function Audio({take}:{take:Take}){return <div className="audio"><div className=
 function App(){
  const [tab,setTab]=useState('Playground'),[providers,setProviders]=useState<Provider[]>([]),[settings,setSettings]=useState<Settings>(initial),[text,setText]=useState(''),[takes,setTakes]=useState<Take[]>([]),[result,setResult]=useState<Take|null>(null),[busy,setBusy]=useState(false),[loading,setLoading]=useState(true),[error,setError]=useState(''),[status,setStatus]=useState(''),[query,setQuery]=useState('');
  const [voiceLanguage,setVoiceLanguage]=useState('all'),[voiceProtocol,setVoiceProtocol]=useState('all'),[voiceProvider,setVoiceProvider]=useState('all'),[previewText,setPreviewText]=useState('Hello. I am speaking in this voice. Do you like me?');
- const [preview,setPreview]=useState<{url:string,key:string,label:string}|null>(null),[previewPending,setPreviewPending]=useState(''),[previewPlaying,setPreviewPlaying]=useState(false);
+ const [preview,setPreview]=useState<{url:string,key:string,label:string,cached:boolean}|null>(null),[previewPending,setPreviewPending]=useState(''),[previewPlaying,setPreviewPlaying]=useState(false);
  const previewRef=useRef<HTMLAudioElement>(null),tabRef=useRef(tab);
+ const [auditionCache]=useState(()=>new AuditionCache());
  useEffect(()=>{tabRef.current=tab;if(tab!=='Voices')setPreview(null)},[tab]);
- useEffect(()=>{if(!preview)return;const player=previewRef.current;if(player){player.play().catch(()=>{setStatus('Preview ready. Press play if your browser blocks autoplay.');});}return()=>{player?.pause();URL.revokeObjectURL(preview.url)}},[preview]);
+ useEffect(()=>{
+   if(!preview)return;
+   const player=previewRef.current;
+   let current=true;
+   player?.play().catch(()=>{if(current)setStatus('Preview ready. Press play if your browser blocks autoplay.');});
+   return()=>{current=false;player?.pause();URL.revokeObjectURL(preview.url)};
+ },[preview]);
  const [project,setProject]=useState<Project>({id:uid(),title:'Untitled conversation',characters:[],lines:[]}),[projects,setProjects]=useState<Project[]>([]),[mixTake,setMixTake]=useState<Take|null>(null);
- async function refresh(){setLoading(true);try{const p=await api<Provider[]>('/api/providers');setProviders(p);setSettings(s=>s.provider?s:choose(p[0]));}catch(e){setError(String(e.message))}finally{setLoading(false)}}
+ function clearAuditions(){auditionCache.clear();setPreview(null);setPreviewPlaying(false);}
+ function editPreviewSentence(sentence:string){if(sentence===previewText)return;clearAuditions();setPreviewText(sentence);}
+ async function refresh(){setLoading(true);try{const p=await api<Provider[]>('/api/providers');clearAuditions();setProviders(p);setSettings(s=>s.provider?s:choose(p[0]));}catch(e){setError(String(e.message))}finally{setLoading(false)}}
  async function history(){setTakes(await api<Take[]>('/api/takes'));}
  useEffect(()=>{refresh();history().catch(e=>setError(e.message));api<Project[]>('/api/projects').then(setProjects).catch(e=>setError(e.message));},[]);
  async function perform(fn:()=>Promise<void>){if(busy)return;setBusy(true);setError('');setStatus('');try{await fn()}catch(e){setError(e.message)}finally{setBusy(false)}}
@@ -85,10 +95,16 @@ function App(){
  function audition(p:Provider,protocol:Settings['protocol'],v:Voice){
    if(busy||!previewText.trim())return;
    const key=voiceKey(p,protocol,v),s=chooseVoice(p,protocol,v,voiceLanguage);
-   setPreview(null);setPreviewPlaying(false);setPreviewPending(key);
+   const cacheKey=auditionKey(s,previewText);
+   const label=v.name+' · '+p.name+' · '+(protocol==='openai'?'OpenAI':'Wyoming');
+   const play=(blob:Blob,cached:boolean)=>setPreview({url:URL.createObjectURL(blob),key,label,cached});
+   setPreview(null);setPreviewPlaying(false);setError('');setStatus('');
+   const hit=auditionCache.get(cacheKey);
+   if(hit){play(hit,true);return;}
+   setPreviewPending(key);
    perform(async()=>{try{
-     const blob=await previewAudio(s,previewText);
-     if(tabRef.current==='Voices')setPreview({url:URL.createObjectURL(blob),key,label:v.name+' · '+p.name+' · '+(protocol==='openai'?'OpenAI':'Wyoming')});
+     const result=await auditionCache.load(cacheKey,()=>previewAudio(s,previewText));
+     if(result&&tabRef.current==='Voices')play(result.blob,result.cached);
    }finally{setPreviewPending('')}});
  }
  function openVoice(p:Provider,protocol:Settings['protocol'],v:Voice){
@@ -120,9 +136,9 @@ function App(){
  {tab==='Dialogue'&&<><div className="toolbar"><input className="project-title" value={project.title} onChange={e=>setProject(p=>({...p,title:e.target.value}))}/><button disabled={busy} onClick={()=>perform(save)} className="secondary">Save project</button><button className="secondary" onClick={()=>download('conversation.json',project)}>Export JSON</button><button className="secondary" onClick={()=>download('script.txt',project.lines.map(l=>(project.characters.find(c=>c.id===l.character)?.name||'Speaker')+': '+l.text).join('\n'))}>Export script</button></div><section className="panel"><div className="section-title"><h2>Cast</h2><button className="secondary" disabled={busy||project.characters.length>=30} onClick={addChar}>+ Character</button></div><div className="cast">{project.characters.map(c=><details key={c.id}><summary>{c.name}<small>{c.settings.voice||'Choose voice'}</small></summary><label>Character name<input value={c.name} onChange={e=>editChar(c.id,{name:e.target.value})}/></label><Selector compact value={c.settings} providers={providers} onChange={s=>editChar(c.id,{settings:s})}/><button className="secondary" disabled={project.lines.some(l=>l.character===c.id)||busy} onClick={()=>setProject(p=>({...p,characters:p.characters.filter(x=>x.id!==c.id)}))}>Remove character</button></details>)}</div>{!project.characters.length&&<p className="muted">Add characters to assign individual voices.</p>}</section><section className="panel"><div className="section-title"><h2>Script</h2><button className="secondary" disabled={busy||project.lines.length>=50} onClick={addLine}>+ Line</button></div>{project.lines.map((l,i)=><article className="line" key={l.id}><div className="line-top"><select aria-label="Speaker" value={l.character} onChange={e=>editLine(l.id,{character:e.target.value})}>{project.characters.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select><span className="muted">{fresh(l,project)?'Ready':l.take?'Stale take':'Not generated'}</span><button className="secondary" aria-label="Move up" disabled={busy||i===0} onClick={()=>move(i,-1)}>↑</button><button className="secondary" aria-label="Move down" disabled={busy||i===project.lines.length-1} onClick={()=>move(i,1)}>↓</button><button className="secondary" disabled={busy} onClick={()=>{setProject(p=>({...p,lines:p.lines.filter(x=>x.id!==l.id)}));setMixTake(null)}}>×</button></div><textarea maxLength={4096} placeholder="Dialogue line…" value={l.text} onChange={e=>editLine(l.id,{text:e.target.value})}/><details><summary>Line voice override</summary><label className="check"><input type="checkbox" checked={!!l.override} onChange={e=>editLine(l.id,{override:e.target.checked?{...(project.characters.find(c=>c.id===l.character)?.settings||settings)}:undefined})}/>Customize this line</label>{l.override&&<Selector compact providers={providers} value={l.override} onChange={s=>editLine(l.id,{override:s})}/>}</details><button className="secondary" disabled={busy||!l.text.trim()} onClick={()=>perform(()=>lineGen(l,project))}>▶ {l.take?'Regenerate':'Generate'} line</button>{l.take&&<Audio take={l.take}/>}</article>)}{!project.lines.length&&<p className="muted">Add a line to start your conversation.</p>}<div className="actions"><button className="primary" disabled={busy||!project.lines.length} onClick={()=>perform(async()=>{const p=project;for(const l of p.lines.filter(l=>!fresh(l,p)))await lineGen(l,p);setStatus('All stale or missing lines generated.')})}>{busy?'Working…':'Generate missing / stale'}</button><button className="secondary" disabled={busy||!project.lines.length||project.lines.some(l=>!fresh(l,project))} onClick={()=>perform(async()=>{setMixTake(await api('/api/mix','POST',{ids:project.lines.map(l=>l.take!.id)}));await history()})}>Render sequence</button></div>{mixTake&&<Audio take={mixTake}/>}</section></>}
  {tab==='Voices'&&<section className="panel">
   <div className="section-title"><h2>Voice catalogue</h2><input aria-label="Search voices" placeholder="Search voices or providers" value={query} onChange={e=>setQuery(e.target.value)}/></div>
-  <div className="voice-audition"><label>Preview sentence<textarea maxLength={4096} value={previewText} onChange={e=>setPreviewText(e.target.value)} placeholder="Enter a sample sentence…"/></label>
-    <small>Click a voice card to hear this text. Use the ↗ shortcut to open its settings in the Playground. Enter text in the language you want to test; previews are not saved. When the voice language does not match the model, OpenAI previews use the model default.</small>
-    {preview&&<div className="voice-player"><strong>{preview.label}</strong><audio key={preview.url} ref={previewRef} controls src={preview.url} onPlay={()=>setPreviewPlaying(true)} onPause={()=>setPreviewPlaying(false)} onEnded={()=>setPreviewPlaying(false)}/></div>}
+  <div className="voice-audition"><label>Preview sentence<textarea maxLength={4096} value={previewText} onChange={e=>editPreviewSentence(e.target.value)} placeholder="Enter a sample sentence…"/></label>
+    <small>Click a voice card to hear this text. Use the ↗ shortcut to open its settings in the Playground. Enter text in the language you want to test; auditions are cached for this browser session and cleared when you edit the sentence. When the voice language does not match the model, OpenAI previews use the model default.</small>
+    {preview&&<div className="voice-player"><strong>{preview.label}{preview.cached&&<small> · Cached replay</small>}</strong><audio key={preview.url} ref={previewRef} controls src={preview.url} onPlay={()=>setPreviewPlaying(true)} onPause={()=>setPreviewPlaying(false)} onEnded={()=>setPreviewPlaying(false)}/></div>}
   </div>
   <div className="voice-language-selector"><span className="muted">Advertised voice language</span><div className="voice-language-chips" role="group" aria-label="Advertised voice language">
     {['all',...languageOptions,...(languageCount('unknown')?['unknown']:[])].map(l=><button key={l} className={voiceLanguage===l?'active':'secondary'} aria-pressed={voiceLanguage===l} onClick={()=>setVoiceLanguage(l)}>{l==='all'?'All languages':l==='unknown'?'Unknown':langName(l)} <small>{languageCount(l)}</small></button>)}

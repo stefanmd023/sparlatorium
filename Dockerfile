@@ -31,9 +31,10 @@ FROM runtime AS test
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
 COPY app/tests ./tests
+COPY app/src/audition-cache.ts ./src/audition-cache.ts
 COPY experiments/blood-poc/mock_services.py /mock_services.py
 ENV MOCK_FILE=/mock_services.py BLOOD_PROBE=/usr/local/bin/sparlatorium-blood-live
 USER 10001:10001
-CMD ["node","--test","tests/integration.test.mjs"]
+CMD ["node","--test","tests/integration.test.mjs","tests/audition-cache.test.mjs"]
 
 FROM runtime AS production
