@@ -2,7 +2,24 @@
 
 This branch is the first runnable application milestone, building on the Blood proof of concept. It is not a tagged release.
 
-## Run on your Docker host
+## Deploy with Portainer (recommended)
+
+The development workflow publishes `ghcr.io/stefanmd023/sparlatorium:dev` and a commit-specific `dev-<12-character-sha>` tag only after the integration suite passes. The image is currently built for Linux amd64. Use the commit-specific tag if you want to pin a tested build. No local image compilation is necessary.
+
+On docker01, prepare the persistent data directory:
+
+```sh
+mkdir -p /data/sparlatorium
+chown 10001:10001 /data/sparlatorium
+```
+
+In Portainer, create a standalone Docker stack named `sparlatorium` using [portainer-compose.yaml](portainer-compose.yaml). The sample explicitly names the three Phonon instances and their published ports. The provider configuration is supplied by the stack environment; update these values in Portainer if your endpoints change. Optionally enter `SPARLATORIUM_PASSWORD` as a stack environment variable; sign in as `studio` with that password. Use only a trusted LAN or an authenticated TLS reverse proxy.
+
+A newly published personal GHCR package is private by default. Pull it using configured registry credentials in Portainer, or choose to make the package public in GitHub **Package settings** (this is irreversible). Once public, the image can be pulled anonymously.
+
+After deployment open `http://<docker01-LAN-IP>:8090`. Use Portainer's pull-and-redeploy option for updates. The bind mount persists the SQLite database and audio.
+
+## Alternative: build locally from source
 
 Clone the development branch, then prepare the external data directory. The supplied provider file is an example of Stefan's three local Phonon instances, not a built-in default.
 

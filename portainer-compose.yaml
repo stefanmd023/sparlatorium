@@ -1,0 +1,21 @@
+services:
+  sparlatorium:
+    image: ghcr.io/stefanmd023/sparlatorium:dev
+    container_name: sparlatorium
+    network_mode: host
+    environment:
+      PORT: "8090"
+      SPARLATORIUM_PASSWORD: ${SPARLATORIUM_PASSWORD:-}
+      SPARLATORIUM_PROVIDERS: >-
+        [
+          {"id":"phonon","name":"Phonon","kind":"phonon","openai":"http://127.0.0.1:8581/v1","wyoming":"127.0.0.1:10201"},
+          {"id":"phononIT","name":"Phonon IT","kind":"phonon","openai":"http://127.0.0.1:8582/v1","wyoming":"127.0.0.1:10202"},
+          {"id":"phononKO","name":"Phonon KO","kind":"phonon","openai":"http://127.0.0.1:8583/v1","wyoming":"127.0.0.1:10203"}
+        ]
+    volumes:
+      - /data/sparlatorium:/data
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

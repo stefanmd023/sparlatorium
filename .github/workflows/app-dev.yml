@@ -1,16 +1,46 @@
-name: Sparlatorium development build
+name: Sparlatorium development build and publish
 on:
   push:
     branches: [development]
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: sparlatorium-dev-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   integration:
+    if: github.ref == 'refs/heads/development'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
-      - run: docker build --target test -t sparlatorium-test .
-      - run: docker run --rm --network none sparlatorium-test
-      - run: docker build --target production -t sparlatorium:dev .
+      - name: Build integration test image
+        run: docker build --target test -t sparlatorium-test .
+      - name: Test real Blood protocol transport and web gateway
+        run: docker run --rm --network none sparlatorium-test
+      - name: Build production image
+        run: |
+          docker build --target production \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=dev-${GITHUB_SHA:0:12}" \
+            -t sparlatorium:dev .
+      - name: Authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Publish tested image
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker tag sparlatorium:dev "$IMAGE:dev-${GITHUB_SHA:0:12}"
+          docker tag sparlatorium:dev "$IMAGE:dev"
+          docker push "$IMAGE:dev-${GITHUB_SHA:0:12}"
+          docker push "$IMAGE:dev"
+          docker buildx imagetools inspect "$IMAGE:dev"
+      - name: Sign out of GHCR
+        if: always()
+        run: docker logout ghcr.io
