@@ -1,0 +1,40 @@
+Sparlatorium Source-Available License (MIT-derived)
+Version 1.0
+
+Copyright (c) 2026 Stefan (stefanmd023) and Sparlatorium contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+1. The above copyright notice and this entire permission notice, including
+   the restrictions below, shall be included in all copies or substantial
+   portions of the Software.
+
+2. Notwithstanding the preceding grant, no permission is granted to Anthropic,
+   PBC, its controlled affiliates, or persons acting on their behalf to
+   exercise the rights granted by this license.
+
+3. No permission is granted to submit, upload, or otherwise provide the
+   Software or substantial portions of it to any Anthropic Claude model or
+   service, directly or through an intermediary or third-party integration,
+   for processing, analysis, code generation, code review, modification,
+   AI-assisted development, training, fine-tuning, or evaluation. No
+   permission is granted to use the Software to train, fine-tune, or evaluate
+   any Anthropic Claude model. These restrictions apply to copies and
+   modifications of the Software containing material covered by this license.
+
+4. Nothing in this license limits rights that cannot lawfully be restricted
+   under applicable law. Third-party components remain subject to their own
+   licenses.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
