@@ -1,7 +1,7 @@
 # Sparlatorium — Technical Design
 
 **Status:** Active development preview. Implemented capabilities and remaining roadmap are distinguished below.  
-**Date:** 2026-12-31
+**Date:** 2027-01-02 (Blood migration candidate)
 
 ## 1. Goals and principles
 
@@ -81,12 +81,12 @@ Metrics: request-to-first-audio latency when observable, end-to-end generation t
 
 ```mermaid
 flowchart TD
-    UI[React web UI] --> API[Node 24 web gateway]
+    UI[React web UI] --> API[Blood 0.0.30 native web server]
     API --> DB[(SQLite metadata)]
     API --> FS[(Persistent assets)]
     API --> JOB[Bounded generation jobs]
     JOB --> ROUTE[Validated route and adapter selection]
-    ROUTE --> BLOOD[Blood 0.0.27 speech transport]
+    ROUTE --> BLOOD[In-process Blood adapters]
     BLOOD --> HTTP[OpenAI-compatible TTS adapter]
     BLOOD --> WY[Wyoming adapter]
     HTTP --> PH[Phonon extension]
@@ -94,16 +94,16 @@ flowchart TD
     NAT --> NW[Native Phonon worker]
     HTTP --> END[Existing speech endpoints]
     WY --> END
-    JOB --> MIX[FFmpeg audio processing]
+    JOB --> MIX[Native Blood PCM/WAV processing]
     MIX --> FS
     API --> LLM[Optional configured LLM]
 ```
 
 Implemented stack and planned extensions:
 - React + TypeScript + Vite; responsive UI, browser WAV playback, voice auditions with bounded in-memory caching. Waveform/timeline visualization remains planned.
-- Blood 0.0.27 for the actual OpenAI HTTP and Wyoming binary protocol transport, invoked by a non-root Node 24 gateway. Node handles HTTP serving, validation, SQLite, FFmpeg orchestration and optional local LLM requests. Blood's pre-alpha native application server is a separate future evaluation, not an implemented migration.
-- SQLite (built-in Node SQLite API) and filesystem WAV assets. Formal migrations/backup tooling remain future work; no mandatory Redis or external database.
-- FFmpeg decodes to 24 kHz mono PCM WAV and concatenates mixes. Raw-source retention, loudness normalization, richer mixing and additional export formats are planned.
+- Blood 0.0.30 for the entire backend: native HTTP server, validation, discovery, SQLite, native audio processing, OpenAI/Wyoming protocol transport and optional local LLM requests. React remains a static browser client. The previous Node gateway remains on the original development branch.
+- SQLite (Blood sql.sqlite) and filesystem WAV assets. Formal migrations/backup tooling remain future work; no mandatory Redis or external database.
+- Blood normalizes source audio to 24 kHz mono PCM WAV and concatenates mixes without invoking FFmpeg. Raw-source retention, loudness normalization, richer mixing and additional export formats are planned.
 - Multi-stage Docker build; frontend served by backend on same origin, optional separately built native worker.
 - GitHub Actions runs type checking and integration/unit tests, builds the Linux amd64 Docker image and publishes tested development tags to `ghcr.io/stefanmd023/sparlatorium`. Stable tagged releases and multi-platform CI remain planned.
 

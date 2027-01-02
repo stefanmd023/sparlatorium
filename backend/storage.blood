@@ -1,0 +1,183 @@
+/// Durable studio metadata and canonical WAV storage.
+namespace poc.studio
+
+@derive(std.Json)
+pub struct Take {
+    pub id: str, pub created: str, pub bytes: u64,
+    @std.Json(rename: "type") pub kind: str,
+    pub text: str, pub duration: f64,
+    @std.Json(omit_empty) pub provider: Option<str> = .None,
+    @std.Json(omit_empty) pub protocol: Option<str> = .None,
+    @std.Json(omit_empty) pub model: Option<str> = .None,
+    @std.Json(omit_empty) pub voice: Option<str> = .None,
+    @std.Json(omit_empty) pub language: Option<str> = .None,
+    @std.Json(omit_empty) pub experimental: Option<bool> = .None,
+    @std.Json(omit_empty) pub request: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub firstAudioMs: Option<u64> = .None,
+    @std.Json(omit_empty) pub elapsedMs: Option<u64> = .None,
+    @std.Json(omit_empty) pub transport: Option<str> = .None,
+    @std.Json(omit_empty) pub takeIds: Option<Vec<str>> = .None,
+}
+@derive(std.Json)
+pub struct Character {
+    pub id: str, pub name: str, pub settings: Settings,
+    @std.Json(omit_empty) pub personality: Option<str> = .None,
+    @std.Json(omit_empty) pub draftRoutes: Option<Vec<str>> = .None,
+}
+@derive(std.Json)
+pub struct Line {
+    pub id: str, pub character: str, pub text: str,
+    @std.Json(omit_empty) pub language: Option<str> = .None,
+    @std.Json(omit_empty) pub override: Option<Settings> = .None,
+    @std.Json(omit_empty) pub take: Option<Take> = .None,
+    @std.Json(omit_empty) pub fingerprint: Option<str> = .None,
+}
+@derive(std.Json)
+pub struct Project { pub id: str, pub title: str, pub characters: Vec<Character>, pub lines: Vec<Line> }
+@derive(std.Json)
+pub struct Deleted { pub deleted: u64, pub failed: u64, pub removed: Vec<str> }
+@derive(sql.Row)
+struct TakeRow { meta: str }
+@derive(sql.Row)
+struct IdRow { id: str }
+@derive(sql.Row)
+struct ProjectRow { id: str, data: str }
+
+pub fn setup(root: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, sql.Error, std.json.Bad } {
+    std.sys.Fs.make_dir_all("$root/assets")?
+    provide { sql.sqlite.Open("$root/sparlatorium.sqlite3", sql.sqlite.OpenOptions {}) } {
+        sql.exec_script("CREATE TABLE IF NOT EXISTS takes(id TEXT PRIMARY KEY, created TEXT NOT NULL, meta TEXT NOT NULL); CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, updated TEXT NOT NULL, data TEXT NOT NULL);")?
+        recover(root)?
+    }
+}
+pub fn take_rows() -> Vec<Take> needs { sql.Db } fails { sql.Error, std.json.Bad } {
+    let rows = sql.query_as<TakeRow>("SELECT meta FROM takes ORDER BY created DESC LIMIT 1000",[])?
+    let out: Vec<Take> = []
+    for r in rows { out.push(std.json.decode<Take>(r.meta)?) }
+    out
+}
+pub fn get_take(id: str) -> Take needs { sql.Db } fails { ApiError, sql.Error, std.json.Bad } {
+    if !safe_id(id) { fail ApiError {status:404,message:"Take not found."} }
+    let rows = sql.query_as<TakeRow>("SELECT meta FROM takes WHERE id=?",[sql.text(id)])?
+    if rows.is_empty() { fail ApiError {status:404,message:"Take not found."} }
+    std.json.decode<Take>(rows[0].meta)?
+}
+pub fn all_ids() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<IdRow>("SELECT id FROM takes",[])?
+    let out: Vec<str> = []
+    for r in rows { out.push(r.id.clone()) }
+    out
+}
+pub fn save_take(root: str, t: Take, wav: [u8]) -> Take needs { sql.Db, std.sys.Fs } fails { ApiError, sql.Error, std.sys.IoError } {
+    if sql"SELECT count(*) FROM takes".scalar<i64>()? >= 1000 { fail ApiError {status:507,message:"Recording limit reached. Delete unused takes."} }
+    let path = "$root/assets/${t.id}.wav"
+    std.sys.Fs.write(path,wav.to_vec())?
+    try {
+        let _ = sql.exec("INSERT INTO takes VALUES(?,?,?)",[sql.text(t.id),sql.text(t.created),sql.text(std.json.encode(t))])?
+    } catch { _ => { let _ = try std.sys.Fs.remove(path); fail ApiError {status:500,message:"Could not persist recording."} } }
+    t.clone()
+}
+pub fn new_speech(input: SpeechInput, result: Synthesized) -> Take needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno, std.json.Bad } {
+    Take { id:std.Uuid.v4()?.text(),created:std.time.format_rfc3339(std.sys.Clock.wall()),bytes:result.recording.wav.len(),kind:"speech",text:input.text.clone(),duration:poc.sound.duration(result.recording.frames),
+        provider:.Some(input.provider.clone()),protocol:.Some(input.protocol.clone()),model:.Some(input.model.clone()),voice:.Some(input.voice.clone()),language:.Some(input.language.clone()),experimental:.Some(input.experimental),
+        request:.Some(std.json.Value.parse(result.request)?),firstAudioMs:.Some(result.first_ms),elapsedMs:.Some(result.elapsed_ms),transport:.Some(result.transport.clone()) }
+}
+pub fn mix_takes(root: str, ids: [str]) -> Take needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { ApiError, sql.Error, std.json.Bad, std.os.Errno, std.sys.IoError, poc.sound.SoundError, audio.Error } {
+    if ids.is_empty() || ids.len()>50 { fail ApiError {status:400,message:"Select 1–50 takes."} }
+    let samples: Vec<i16> = []
+    let text = ""
+    let duration = 0.0
+    for id in ids {
+        let t = get_take(id)?
+        duration += t.duration
+        if duration > 180.0 { fail ApiError {status:400,message:"Mix duration exceeds 180 seconds."} }
+        if !text.is_empty() { text.push("\n") }
+        text.push(t.text)
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("$root/assets/$id.wav",32*1024*1024)?
+        poc.sound.append_canonical(mut samples,raw.view_of())?
+    }
+    let a = poc.sound.mix_samples(samples)?
+    let t = Take {id:std.Uuid.v4()?.text(),created:std.time.format_rfc3339(std.sys.Clock.wall()),bytes:a.wav.len(),kind:"mix",text,duration:poc.sound.duration(a.frames),takeIds:.Some(ids.to_vec())}
+    save_take(root,t,a.wav)?
+}
+pub fn project_rows() -> Vec<Project> needs { sql.Db } fails { sql.Error, std.json.Bad } {
+    let rows = sql.query_as<ProjectRow>("SELECT id,data FROM projects ORDER BY updated DESC",[])?
+    let out: Vec<Project> = []
+    for row in rows { out.push(std.json.decode<Project>(row.data)?) }
+    out
+}
+fn strip_missing(mut p: Project, existing: [str]) -> bool {
+    let changed = false
+    for i in 0..p.lines.len() {
+        if p.lines[i].take is .Some(t) {
+            if !existing.to_vec().contains(t.id) { p.lines[i].take=.None; p.lines[i].fingerprint=.None; changed=true }
+        }
+    }
+    changed
+}
+pub fn save_project(mut p: Project) needs { sql.Db, std.sys.Clock } fails { ApiError, sql.Error } {
+    if !safe_id(p.id) || utf16_len(p.title)>200 || p.lines.len()>50 || p.characters.len()>30 { fail ApiError {status:400,message:"Invalid project."} }
+    let ids = all_ids()?
+    let _ = strip_missing(mut p,ids)
+    let _ = sql.exec("INSERT INTO projects VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,data=excluded.data",[sql.text(p.id),sql.text(std.time.format_rfc3339(std.sys.Clock.wall())),sql.text(std.json.encode(p))])?
+}
+// A deletion first renames its WAV to an adjacent pending path, then commits
+// the database transaction. A restart can restore the file or finish deletion.
+fn recover(root: str) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError, std.json.Bad } {
+    let ids = all_ids()?
+    let path = "$root/assets"
+    for entry in std.sys.Fs.list(path)? {
+        let name=entry.name
+        if name.ends_with(".wav.pending") {
+            let id=name[0..name.len()-12]
+            if !(try std.Uuid.parse(id)).is_ok() { continue }
+            if ids.contains(id) {
+                if std.sys.Fs.exists("$path/$id.wav")? { std.sys.Fs.remove("$path/$name")? }
+                else { std.sys.Fs.rename("$path/$name","$path/$id.wav")? }
+            } else { std.sys.Fs.remove("$path/$name")? }
+        } else if name.ends_with(".wav") {
+            let id=name[0..name.len()-4]
+            if (try std.Uuid.parse(id)).is_ok() && !ids.contains(id) { std.sys.Fs.remove("$path/$name")? }
+        }
+    }
+    // A manually removed or damaged recording must not leave a dangling
+    // reference, including in an existing project.
+    let missing: Vec<str>=[]
+    for id in ids { if !std.sys.Fs.exists("$path/$id.wav")? { missing.push(id.clone()) } }
+    if !missing.is_empty() { let _ = delete_metadata(missing)? }
+}
+fn delete_metadata(removed: [str]) needs { sql.Db, std.sys.Clock } fails { sql.Error, std.json.Bad } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        for id in removed { let _ = tx.exec(sql"DELETE FROM takes WHERE id=${id}")? }
+        let rows = tx.query_as<ProjectRow>(sql"SELECT id,data FROM projects")?
+        let existing_rows = tx.query_as<IdRow>(sql"SELECT id FROM takes")?
+        let existing: Vec<str> = []
+        for r in existing_rows { existing.push(r.id.clone()) }
+        for r in rows {
+            let p = std.json.decode<Project>(r.data)?
+            if strip_missing(mut p,existing) {
+                let data=std.json.encode(p)
+                let updated=std.time.format_rfc3339(std.sys.Clock.wall())
+                let _ = tx.exec(sql"UPDATE projects SET updated=${updated},data=${data} WHERE id=${r.id}")?
+            }
+        }
+        0i64
+    })?
+}
+pub fn delete_takes(root: str, ids: [str]) -> Deleted needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.json.Bad, ApiError } {
+    let removed: Vec<str> = []
+    let failed: u64 = 0
+    for id in ids {
+        if !safe_id(id) { failed+=1; continue }
+        let path = "$root/assets/$id.wav"
+        let ok: bool = try { if std.sys.Fs.exists(path)? { std.sys.Fs.rename(path,"$path.pending")? }; true } catch { _ => false }
+        if ok { removed.push(id.clone()) } else { failed+=1 }
+    }
+    let committed: bool=try { delete_metadata(removed)?; true } catch { _=>false }
+    if !committed {
+        for id in removed { let path="$root/assets/$id.wav"; let _=try std.sys.Fs.rename("$path.pending",path) }
+        fail ApiError {status:500,message:"Could not persist recording deletion."}
+    }
+    for id in removed { let _=try std.sys.Fs.remove("$root/assets/$id.wav.pending") }
+    Deleted {deleted:removed.len(),failed,removed}
+}

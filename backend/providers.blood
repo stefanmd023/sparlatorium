@@ -39,7 +39,7 @@ struct WyVoice { name: str, @std.Json(omit_empty) language: Option<str> = .None 
 struct WySpeech { text: str, @std.Json(omit_empty) voice: Option<WyVoice> = .None }
 
 // Match the existing browser/JavaScript UTF-16 limits for multilingual input.
-fn utf16_len(s: str) -> u64 {
+pub fn utf16_len(s: str) -> u64 {
     let count: u64 = 0
     for i in 0..s.len() {
         let c = s.byte(i)

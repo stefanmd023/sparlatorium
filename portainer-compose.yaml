@@ -1,10 +1,10 @@
 services:
-  sparlatorium:
-    image: ghcr.io/stefanmd023/sparlatorium:dev
-    container_name: sparlatorium
+  sparlatorium-blood:
+    image: ghcr.io/stefanmd023/sparlatorium:blood-dev
+    container_name: sparlatorium-blood
     network_mode: host
     environment:
-      PORT: "8090"
+      PORT: "8091"
       SPARLATORIUM_PASSWORD: ${SPARLATORIUM_PASSWORD:-}
       SPARLATORIUM_PUBLIC_HOST: ${SPARLATORIUM_PUBLIC_HOST:-}
       SPARLATORIUM_LLM_URL: ${SPARLATORIUM_LLM_URL:-}
@@ -17,7 +17,8 @@ services:
           {"id":"phononKO","name":"Phonon KO","kind":"phonon","openai":"http://127.0.0.1:8583/v1","wyoming":"127.0.0.1:10203"}
         ]
     volumes:
-      - /data/sparlatorium:/data
+      - /data/sparlatorium-blood:/data
+    stop_grace_period: 130s
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true

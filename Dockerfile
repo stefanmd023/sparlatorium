@@ -7,6 +7,9 @@ WORKDIR /blood
 COPY backend/*.blood backend/package.lock ./
 RUN blood pkg fetch && blood check && blood test && blood build poc.live.main -o /sparlatorium-blood-live
 
+FROM blood-build AS studio-build
+RUN blood build poc.studio.main -o /sparlatorium-blood
+
 FROM blood-build AS compatibility-build
 RUN blood build poc.main -o /sparlatorium-blood-poc && blood build poc.compat.main -o /sparlatorium-blood-compat && blood build poc.nativecheck.main -o /sparlatorium-blood-nativecheck
 
@@ -26,26 +29,28 @@ COPY app/index.html app/tsconfig.json ./
 COPY app/src ./src
 RUN npm run typecheck && npm run build
 
-FROM node:24-trixie-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates && rm -rf /var/lib/apt/lists/* && groupadd --gid 10001 studio && useradd --uid 10001 --gid 10001 --system studio && mkdir /data && chown studio:studio /data
+FROM debian:trixie-slim AS runtime
+RUN groupadd --gid 10001 studio && useradd --uid 10001 --gid 10001 --system studio && mkdir /data && chown studio:studio /data
 WORKDIR /app
-COPY --from=blood-build /sparlatorium-blood-live /usr/local/bin/sparlatorium-blood-live
+COPY --from=studio-build /sparlatorium-blood /usr/local/bin/sparlatorium-blood
 COPY --from=web-build /app/dist ./dist
-COPY app/server.mjs app/llm.mjs ./
-ENV DATA_DIR=/data PORT=8090 BIND=0.0.0.0
+ENV DATA_DIR=/data DIST_DIR=/app/dist PORT=8091 BIND=0.0.0.0
 USER 10001:10001
-EXPOSE 8090
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD node -e "fetch('http://127.0.0.1:'+process.env.PORT+'/api/health',{headers:process.env.SPARLATORIUM_PASSWORD?{Authorization:'Basic '+Buffer.from('studio:'+process.env.SPARLATORIUM_PASSWORD).toString('base64')}: {}}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-CMD ["node","server.mjs"]
+EXPOSE 8091
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["sparlatorium-blood","healthcheck"]
+CMD ["sparlatorium-blood"]
 
-FROM runtime AS test
-USER root
-RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
+# Node and Python are test harnesses only; neither exists in the runtime image.
+FROM node:24-trixie-slim AS test
+RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/* && groupadd --gid 10001 studio && useradd --uid 10001 --gid 10001 --system studio
+WORKDIR /app
+COPY --from=runtime /usr/local/bin/sparlatorium-blood /usr/local/bin/sparlatorium-blood
+COPY --from=runtime /app/dist ./dist
 COPY app/tests ./tests
 COPY app/src/audition-cache.ts ./src/audition-cache.ts
 COPY experiments/blood-poc/mock_services.py /mock_services.py
-ENV MOCK_FILE=/mock_services.py BLOOD_PROBE=/usr/local/bin/sparlatorium-blood-live
+ENV MOCK_FILE=/mock_services.py STUDIO_BINARY=/usr/local/bin/sparlatorium-blood
 USER 10001:10001
-CMD ["node","--test","tests/integration.test.mjs","tests/audition-cache.test.mjs","tests/llm-routes.test.mjs"]
+CMD ["node","--test","tests/integration.test.mjs","tests/audition-cache.test.mjs"]
 
 FROM runtime AS production

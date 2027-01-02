@@ -1,6 +1,11 @@
 /// In-process synthesis and normalization, independent of HTTP routes/storage.
 namespace poc.studio
 
+@derive(std.Json)
+struct UpstreamMessage { message: str }
+@derive(std.Json)
+struct UpstreamError { error: UpstreamMessage }
+
 pub struct Synthesized {
     pub recording: poc.sound.Recording,
     pub first_ms: u64,
@@ -19,6 +24,8 @@ pub fn synthesize(input: SpeechInput, providers: [ProviderConfig], catalog: [Pro
         let result: Option<poc.transport.HttpResult> = try { provide { http.TlsNone } { poc.transport.http_request(request,32*1024*1024)? } }
         let .Some(response) = result else { fail ApiError {status:502,message:"Speech service unavailable or timed out."} }
         if response.status < 200 || response.status >= 300 {
+            let detail: Option<UpstreamError>=if response.body.len()<=8192 {try std.json.decode_bytes<UpstreamError>(response.body)} else {.None}
+            if detail is .Some(d) { if !d.error.message.is_empty() && utf16_len(d.error.message)<=500 { fail ApiError {status:502,message:d.error.message.clone()} } }
             fail ApiError {status:502,message:"Speech service returned HTTP ${response.status}."}
         }
         let result_audio: Option<poc.sound.Recording> = try { if p.kind=="phonon" { poc.sound.pcm(response.body,24000,2,1)? } else { poc.sound.wav(response.body)? } }

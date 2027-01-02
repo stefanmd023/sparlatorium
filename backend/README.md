@@ -1,11 +1,10 @@
-# Blood backend — Phase 1 compatibility gate
+# Blood backend — migration and verification
 
-This is the production backend source root on `experiment/blood-backend`. The
-existing web gateway is retained during Phase 1. `live.blood` is the existing
+This is the production backend source root on `experiment/blood-backend`. The former
+Node gateway was retained during Phase 1; Phase 2 replaces it completely. `live.blood` is the existing
 transport, freshly pinned and built with Blood 0.0.30; `main.blood` is the
 original baseline fixture and `compat.blood` is a loopback-only test server.
-Neither fixture server is a production application endpoint. Phase 2 replaces
-Node.js application logic here, after the gate is accepted. The historical
+Neither fixture server is a production application endpoint. Phase 2 implements all application logic here, after the live gate passed. The historical
 `experiments/blood-poc` remains as a record and test fixture source.
 
 ## Reproducible tests
@@ -60,17 +59,27 @@ This establishes transport compatibility, including experimental language
 requests, not pronunciation quality. An actual configured LLM smoke test
 and comparative live performance remain unverified.
 
-## Phase 2 migration (work in progress)
+## Phase 2 native application
 
-The production-intended native modules are under this same backend root:
-`transport.blood` (in-process HTTP and Wyoming), `providers.blood` (configured
-endpoint validation and dynamic discovery), `audio.blood` (PCM/WAV normalization
-and concatenation), and `speech.blood` (native synthesis orchestration).
-The existing transport CLI delegates to the shared transport module.
-`nativecheck.blood` exercises those adapters against multilingual loopback
-fixtures. The current gateway remains Node.js until the native routes,
-persistence, LLM and full application regression tests are complete.
-This checkpoint is not a deployable Blood-only backend.
+- `server.blood`: production HTTP API, access gates, bounded worker pool and static files.
+- `transport.blood`, `providers.blood`, `speech.blood`: native in-process transport, configuration, discovery and synthesis.
+- `audio.blood`: PCM/WAV normalization and concatenation.
+- `storage.blood`: SQLite metadata, atomic WAV storage, deletion and startup recovery.
+- `llm.blood`: dynamic language/voice routes and validated local LLM drafts.
+- `nativecheck.blood`: multilingual loopback adapter test; not shipped in production.
+
+The production Docker stage contains the native executable and compiled frontend
+only, plus Debian base system libraries. The compiler, Node, Python, FFmpeg and
+compatibility executables are excluded. The tests execute actual production routes
+using the same compiled native executable running on loopback. GitHub Actions
+publishes the isolated candidate only if the compatibility, full regression
+and runtime smoke gates pass.
+
+Local Phase 2 verification: 13 Blood unit tests, native adapter fixture,
+React typecheck/build, and six application/browser-cache tests passed. The
+integration test verifies native persistence, recording deletion and restart
+recovery, both TTS protocols, multilingual route and LLM validation, concurrent
+generation limits, range requests, Basic auth and health check.
 
 ## Phase 1 acceptance criteria
 
@@ -97,6 +106,6 @@ against actual production routes, including in-flight job draining, SQLite/file
 consistency, worker saturation and bounded resources. The fixture proves the
 underlying mechanisms, not production implementation correctness. Blood cryptography/TLS remain unaudited; target is trusted LAN HTTP.
 
-Phase 2 will use the root Dockerfile and `portainer-compose.yaml` with an
+Phase 2 uses the root Dockerfile and `portainer-compose.yaml` with an
 isolated `blood-dev` image, 8091, and fresh `/data/sparlatorium-blood` data.
 No migration of old recordings or database is planned.

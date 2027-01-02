@@ -1,0 +1,255 @@
+/// Native Blood web gateway. React remains a static browser client.
+namespace poc.studio
+
+struct StudioConfig { root: str, dist: str, password: str, public_host: str, providers: Vec<ProviderConfig>, llm: LlmConfig }
+struct State { catalog: Vec<Provider> = [], jobs: u64 = 0, deleting: bool = false, drafting: bool = false, discovering: bool = false }
+shareable service Studio {
+    fn config() -> StudioConfig;
+    fn catalog() -> Vec<Provider>;
+    fn update_catalog(c: Vec<Provider>);
+    fn acquire(kind: u64) -> u16;
+    fn release(kind: u64);
+    fn jobs() -> u64;
+}
+priv layer StudioLive(config: StudioConfig, state: std.sync.Shared<std.sync.Mutex<State>>): Studio {
+    fn config() -> StudioConfig { config.clone() }
+    fn catalog() -> Vec<Provider> { state.with_mutex(|mut s: State| -> Vec<Provider> { s.catalog.clone() }) }
+    fn update_catalog(c: Vec<Provider>) { state.with_mutex(|mut s: State| { s.catalog=c.clone() }) }
+    fn acquire(kind: u64) -> u16 {
+        state.with_mutex(|mut s: State| -> u16 {
+            if kind==1 {
+                if s.deleting { return 409 }
+                if s.jobs>=2 { return 429 }
+                s.jobs+=1
+            } else if kind==2 {
+                if s.jobs>0 || s.deleting { return 409 }
+                s.deleting=true
+            } else if kind==3 {
+                if s.drafting { return 429 }
+                s.drafting=true
+            } else {
+                if s.discovering { return 429 }
+                s.discovering=true
+            }
+            200
+        })
+    }
+    fn release(kind: u64) {
+        state.with_mutex(|mut s: State| {
+            if kind==1 { s.jobs-=1 } else if kind==2 { s.deleting=false } else if kind==3 { s.drafting=false } else { s.discovering=false }
+        })
+    }
+    fn jobs() -> u64 { state.with_mutex(|mut s: State| -> u64 { s.jobs }) }
+}
+@derive(std.Json)
+struct ErrorBody { error: str }
+@derive(std.Json)
+struct Health { status: str, providers: u64, activeJobs: u64 }
+@derive(std.Json)
+struct Confirm { confirm: bool = false }
+@derive(std.Json)
+struct MixInput { ids: Vec<str> }
+@derive(std.Json)
+struct Saved { saved: bool }
+fn reply<T: std.Json>(status: u16, v: T) -> http.Response {
+    http.Response.json(status,v).with_header("Cache-Control","no-store")
+}
+fn error_reply(status: u16, message: str) -> http.Response {
+    let r=reply(status,ErrorBody {error:message.clone()})
+    if status==401 { return r.with_header("WWW-Authenticate","Basic realm=\"Sparlatorium\", charset=\"UTF-8\"") }
+    r
+}
+fn decode<T: std.Json>(req: http.Request) -> T fails { ApiError } {
+    if !(req.header("Content-Type") ?? "").starts_with("application/json") { fail ApiError {status:415,message:"JSON required."} }
+    let body: Option<T>=try std.json.decode_bytes<T>(req.body_bytes())
+    let .Some(v)=body else { fail ApiError {status:400,message:"Invalid JSON or request fields."} }
+    v
+}
+fn acquire(kind: u64) needs { Studio } fails { ApiError } {
+    let status=Studio.acquire(kind)
+    if status!=200 { fail ApiError {status,message:if status==409 {"Wait for active generation or deletion to finish."} else {"Generation or discovery slots are busy. Try again shortly."}} }
+}
+fn discover(force: bool) -> Vec<Provider> needs { Studio, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ApiError } {
+    let previous=Studio.catalog()
+    if !force && !previous.is_empty() { return previous }
+    if Studio.acquire(4)!=200 {
+        if !previous.is_empty() { return previous }
+        fail ApiError {status:429,message:"Provider discovery is already running."}
+    }
+    defer Studio.release(4)
+    let config=Studio.config()
+    let catalog: Vec<Provider>=[]
+    for p in config.providers { catalog.push(discover_one(p)) }
+    Studio.update_catalog(catalog)
+    catalog
+}
+fn secure_equal(a: str,b: str) -> bool {
+    if a.len()!=b.len() { return false }
+    let mismatch: u8=0
+    for i in 0..a.len() { mismatch = mismatch | (a.byte(i)^b.byte(i)) }
+    mismatch==0
+}
+fn gate(req: http.Request) -> Option<http.Response> needs { Studio } {
+    let config=Studio.config()
+    let host=req.header("Host") ?? ""
+    let parts=host.split(":")
+    let local=parts.len()>0 && parts[0]=="localhost" && parts.len()<=2
+    if !local && !private_authority(host) && (config.public_host.is_empty() || host!=config.public_host) { return .Some(error_reply(403,"Host is not allowed. Configure SPARLATORIUM_PUBLIC_HOST for reverse proxy use.")) }
+    if !config.password.is_empty() {
+        let expected=std.enc.base64_str(std.bytes.of_str("studio:${config.password}"),.Standard)
+        if !secure_equal(req.header("Authorization") ?? "", "Basic $expected") { return .Some(error_reply(401,"Authentication required.")) }
+    }
+    if req.method()!=.Get && req.method()!=.Head {
+        if (req.header("X-Sparlatorium") ?? "")!="1" { return .Some(error_reply(403,"Missing same-origin request header.")) }
+        if req.header("Origin") is .Some(origin) {
+            if origin!="http://$host" && origin!="https://$host" { return .Some(error_reply(403,"Cross-origin request rejected.")) }
+        }
+    }
+    .None
+}
+// Short filesystem/SQLite operations are serialized with a per-data-directory lock.
+// Network generation is performed before entering this lock.
+fn database_route(meta: http.RequestMeta, req: http.Request, root: str) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { ApiError, sql.Error, std.json.Bad, std.sys.IoError, std.os.Errno, poc.sound.SoundError, audio.Error } {
+    match meta.route_id {
+        5 => reply(200,take_rows()?),
+        6 => { let input=decode<Confirm>(req)?; if !input.confirm { fail ApiError {status:400,message:"Explicit confirmation required to delete all recordings."} }; reply(200,delete_takes(root,all_ids()?)?) },
+        9 => { let input=decode<MixInput>(req)?; reply(201,mix_takes(root,input.ids)?) },
+        10 => reply(200,project_rows()?),
+        11 => { let input=decode<Project>(req)?; save_project(mut input)?; reply(200,Saved {saved:true}) },
+        12 => {
+            let t=get_take(req.param(0) ?? "")?
+            http.serve_file(std.path.OsPath.from_str("$root/assets"),"${t.id}.wav",req,http.FileOptions {cache_control:.Some("private, max-age=3600"),max_buffered_bytes:32*1024*1024})
+        },
+        13 => { let t=get_take(req.param(0) ?? "")?; reply(200,delete_takes(root,[t.id.clone()])?) },
+        _ => error_reply(404,"Route not found."),
+    }
+}
+fn worker(meta: http.RequestMeta, req: http.Request) -> http.Response needs { Studio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { ApiError, sql.Error, std.json.Bad, std.sys.IoError, std.os.Errno, poc.sound.SoundError, audio.Error } {
+    let config=Studio.config()
+    let root=config.root
+    if meta.route_id==2 { return reply(200,discover(true)?) }
+    if meta.route_id==3 { return reply(200,llm_info(config.llm,discover(false)?)?) }
+    if meta.route_id==4 {
+        let input=decode<DraftInput>(req)?
+        acquire(3)?
+        defer Studio.release(3)
+        return reply(200,llm_draft(config.llm,discover(false)?,input)?)
+    }
+    if meta.route_id==7 || meta.route_id==8 {
+        let input=decode<SpeechInput>(req)?
+        acquire(1)?
+        defer Studio.release(1)
+        let result=synthesize(input,config.providers,discover(false)?)?
+        if meta.route_id==8 { return http.Response.bytes(200,result.recording.wav.clone()).with_header("Content-Type","audio/wav").with_header("Cache-Control","no-store") }
+        let take=new_speech(input,result)?
+        let lock=std.sys.Fs.lock_path("$root/.studio.lock")?
+        defer lock.release()
+        return provide { sql.sqlite.Open("$root/sparlatorium.sqlite3",sql.sqlite.OpenOptions {}) } {
+            reply(201,save_take(root,take,result.recording.wav)?)
+        }
+    }
+    let kind=if meta.route_id==6 || meta.route_id==13 {2u64} else {if meta.route_id==9 {1u64} else {0u64}}
+    if kind!=0 { acquire(kind)? }
+    defer { if kind!=0 { Studio.release(kind) } }
+    let lock=std.sys.Fs.lock_path("$root/.studio.lock")?
+    defer lock.release()
+    provide { sql.sqlite.Open("$root/sparlatorium.sqlite3",sql.sqlite.OpenOptions {}) } { database_route(meta,req,root)? }
+}
+priv layer NativeWorker: http.WorkerHandler needs { Studio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let response=worker(meta,req) catch {
+            ApiError {status,message} => error_reply(status,message),
+            _ => { std.sys.Stdio.eprintln("Sparlatorium request failed"); error_reply(500,"Internal error. Check server logs.") },
+        }
+        http.Outcome.Reply(move response)
+    }
+}
+priv layer NativeExchange: http.Exchange needs { Studio, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let w=http.BodyPlan.Worker {max_bytes:.Some(131072)}
+        b.add(.Get,"/api/health",1)?
+        b.add_with_plan(.Get,"/api/providers",2,w)?
+        b.add_with_plan(.Get,"/api/llm",3,w)?
+        b.add_with_plan(.Post,"/api/llm/draft",4,w)?
+        b.add_with_plan(.Get,"/api/takes",5,w)?
+        b.add_with_plan(.Delete,"/api/takes",6,w)?
+        b.add_with_plan(.Post,"/api/speech",7,w)?
+        b.add_with_plan(.Post,"/api/preview",8,w)?
+        b.add_with_plan(.Post,"/api/mix",9,w)?
+        b.add_with_plan(.Get,"/api/projects",10,w)?
+        b.add_with_plan(.Post,"/api/projects",11,w)?
+        b.add_with_plan(.Get,"/api/takes/{id}/audio",12,w)?
+        b.add_with_plan(.Delete,"/api/takes/{id}",13,w)?
+        b.add(.Get,"/",14)?
+        b.add(.Get,"/assets/*path",15)?
+    }
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if gate(req) is .Some(r) { return .Reply(r) }
+        .Proceed
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let config=Studio.config()
+        let response=match meta.route_id {
+            1 => reply(200,Health {status:"ok",providers:config.providers.len(),activeJobs:Studio.jobs()}),
+            14 => http.serve_file(std.path.OsPath.from_str(config.dist),"index.html",req),
+            15 => http.serve_file(std.path.OsPath.from_str("${config.dist}/assets"),req.param(0) ?? "",req),
+            _ => error_reply(404,"Route not found."),
+        }
+        http.Outcome.Reply(move response)
+    }
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let _=try head.headers.set("X-Content-Type-Options","nosniff")
+        let _=try head.headers.set("X-Frame-Options","DENY")
+        let _=try head.headers.set("Referrer-Policy","no-referrer")
+        let _=try head.headers.set("Content-Security-Policy","default-src 'self'; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'")
+    }
+}
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, ApiError, sql.Error, http.RouteConflict, http.WorkerLimitExceeded, http.ClientError, http.InvalidHeader, poc.transport.TransportError } {
+    provide { std.sys.Host } {
+        let root=std.sys.Env.var("DATA_DIR") ?? "/data"
+        let dist=std.sys.Env.var("DIST_DIR") ?? "/app/dist"
+        let raw=std.sys.Env.var("SPARLATORIUM_PROVIDERS") ?? ""
+        if raw.is_empty() {
+            if std.sys.Fs.exists("$root/providers.json")? { raw=std.sys.Fs.read_text("$root/providers.json")? } else { raw="[]" }
+        }
+        let providers=parse_config(raw)?
+        let password=std.sys.Env.var("SPARLATORIUM_PASSWORD") ?? ""
+        let config=StudioConfig {root:root.clone(),dist,password:password.clone(),public_host:std.sys.Env.var("SPARLATORIUM_PUBLIC_HOST") ?? "",providers,llm:llm_config(std.sys.Env.var("SPARLATORIUM_LLM_URL") ?? "",std.sys.Env.var("SPARLATORIUM_LLM_MODEL") ?? "",std.sys.Env.var("SPARLATORIUM_LLM_API_KEY") ?? "")}
+        let port=canonical_uint(std.sys.Env.var("PORT") ?? "8090",65535) ?? 0
+        if port==0 { fail ApiError {status:400,message:"Invalid PORT"} }
+        if std.sys.Env.arg(0)==.Some("healthcheck") {
+            provide { http.TlsNone, http.DnsLookup } {
+                let req=http.ClientRequest.get("http://127.0.0.1:$port/api/health").with_timeout(http.ClientTimeout {connect_ms:1500,headers_ms:1500,total_ms:3000,idle_ms:1500})
+                if !password.is_empty() { let auth=std.enc.base64_str(std.bytes.of_str("studio:$password"),.Standard); req=req.with_header("Authorization","Basic $auth")? }
+                let result=poc.transport.http_request(req,1024)?
+                if result.status!=200 { fail ApiError {status:503,message:"Health check failed"} }
+            }
+            return
+        }
+        setup(root)?
+        let signals=std.sys.Signals.open([.Term,.Int])?
+        defer { let _=try signals.close() }
+        let state=std.sync.Shared.new_mutex<State>(State {})
+        defer { let _=state.release_mutex() }
+        let bind=std.sys.Env.var("BIND") ?? "0.0.0.0"
+        if bind!="127.0.0.1" && bind!="0.0.0.0" { fail ApiError {status:400,message:"BIND must be 0.0.0.0 or 127.0.0.1"} }
+        let addr=if bind=="127.0.0.1" {http.LOOPBACK} else {0u32}
+        provide { std.tasks.PoolTasks, http.DnsLookup, http.SseHub.None, StudioLive(config,state), NativeWorker } {
+            let pool=http.WorkerPool.new(http.WorkerConfig {workers:6,offload:http.OffloadOptions {max_in_flight:8},max_response_bytes:40*1024*1024})?
+            defer pool.release()
+            let (srv,handle)=http.BoundServer.bind(http.ServerConfig {port:port.to_u16(),addr,max_conns:64,config:http.Config {max_body:131072,read_progress_ms:10000,linger_max_bytes:131072},drain_ms:120000})?
+            defer handle.release()
+            std.sys.Stdio.eprintln("Sparlatorium ready")
+            scope {
+                let workers=fork {pool.run()}
+                defer pool.close()
+                let ok: bool=provide {http.WorkerLane.FromPool(pool),http.PipeLane.None,http.Ticker.None,NativeExchange} {
+                    try {srv.run_on_signals(signals)?;true} catch { http.RouteConflict.DuplicateRouteId {id} => {std.sys.Stdio.eprintln("Duplicate route id $id");false}, std.sys.IoError {kind,..} => {std.sys.Stdio.eprintln("HTTP I/O error $kind");false}, _=>{std.sys.Stdio.eprintln("HTTP route conflict");false} }
+                }
+                pool.close()
+                workers.join_ok()
+                assert ok
+            }
+        }
+    }
+}

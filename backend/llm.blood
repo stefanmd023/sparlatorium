@@ -1,0 +1,162 @@
+/// Optional OpenAI-compatible dialogue drafting. All voice routes are discovered.
+namespace poc.studio
+
+@derive(std.Json)
+pub struct DraftRoute { pub id: str, pub language: str, pub providerName: str, pub source: str, pub settings: Settings }
+@derive(std.Json)
+pub struct LlmInfo { pub configured: bool, pub models: Vec<str>, pub routes: Vec<DraftRoute>, pub error: Option<str> }
+pub struct LlmConfig { pub base: Option<str>, pub fallback: str, pub key: str, pub error: Option<str> }
+@derive(std.Json)
+pub struct DraftCharacter { pub id: str, pub name: str, pub personality: str = "", pub routes: Vec<str> }
+@derive(std.Json)
+pub struct DraftInput { pub model: str, pub topic: str, pub turns: u64, pub characters: Vec<DraftCharacter> }
+@derive(std.Json)
+struct PromptCharacter { id: str, name: str, personality: str, languages: Vec<str> }
+@derive(std.Json)
+struct Prompt { premise: str, turns: u64, characters: Vec<PromptCharacter> }
+@derive(std.Json)
+struct Message { role: str, content: str }
+@derive(std.Json)
+struct Completion { model: str, stream: bool, max_tokens: u64, messages: Vec<Message> }
+@derive(std.Json)
+struct DraftMessage { content: str }
+@derive(std.Json)
+struct Choice { message: DraftMessage }
+@derive(std.Json)
+struct CompletionResponse { choices: Vec<Choice> }
+@derive(std.Json)
+struct DraftRawLine { character_id: str, language: str, text: str }
+@derive(std.Json)
+struct DraftRaw { lines: Vec<DraftRawLine> }
+@derive(std.Json)
+pub struct DraftLine { pub character: str, pub language: str, pub text: str, pub override: Settings }
+@derive(std.Json)
+pub struct DraftResult { pub lines: Vec<DraftLine>, pub model: str }
+struct Plan { id: str, routes: Vec<DraftRoute> }
+@derive(std.Json)
+struct DiscoveredModel { id: str }
+@derive(std.Json)
+struct DiscoveredModels { data: Vec<DiscoveredModel> }
+
+pub fn llm_config(raw: str, fallback: str, key: str) -> LlmConfig {
+    let base = normalize_base(raw.trim())
+    LlmConfig {base:base.clone(),fallback:fallback.trim().clone(),key:key.clone(),error:if !raw.trim().is_empty() && base.is_none() {.Some("LLM URL must be a private IPv4 HTTP endpoint ending in /v1.")} else {.None}}
+}
+fn add_route(mut routes: Vec<DraftRoute>, p: Provider, protocol: str, model: str, voice: str, lang: str, source: str) fails { ApiError } {
+    let settings = Settings {provider:p.id.clone(),protocol:protocol.clone(),model:model.clone(),voice:voice.clone(),language:if protocol=="openai" && p.kind!="phonon" {""} else {lang.clone()},experimental:false}
+    let material = std.json.encode(settings)
+    let id = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$lang:$material")))
+    for r in routes { if r.id==id { return } }
+    if routes.len()>=10000 { fail ApiError {status:400,message:"Too many discovered voice routes."} }
+    routes.push(DraftRoute {id,language:lang.clone(),providerName:p.name.clone(),source:source.clone(),settings})
+}
+pub fn draft_routes(catalog: [Provider]) -> Vec<DraftRoute> fails { ApiError } {
+    let routes: Vec<DraftRoute>=[]
+    for p in catalog {
+        let model_langs: Vec<str>=[]
+        if p.openai is .Some(c) {
+            for m in c.models { for lang in m.languages {
+                if !valid_lang(lang) { continue }
+                if !model_langs.contains(lang) { model_langs.push(lang.clone()) }
+                for v in c.voices {
+                    if v.languages.is_empty() || v.languages.contains(lang) {
+                        add_route(mut routes,p,"openai",m.id,v.name,lang,if v.languages.is_empty() {"model; voice language unknown"} else {"model + voice"})?
+                    }
+                }
+            } }
+        }
+        if p.wyoming is .Some(c) {
+            for v in c.voices { for lang in v.languages {
+                if !valid_lang(lang) || (p.kind=="phonon" && !model_langs.is_empty() && !model_langs.contains(lang)) { continue }
+                add_route(mut routes,p,"wyoming","",v.name,lang,"Wyoming voice language")?
+            } }
+        }
+    }
+    routes
+}
+fn llm_request<T: std.Json>(req: http.ClientRequest, config: LlmConfig, timeout: u64) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ApiError } {
+    let req = req.clone().with_timeout(http.ClientTimeout {connect_ms:5000,headers_ms:timeout,total_ms:timeout,idle_ms:timeout})
+    if !config.key.is_empty() {
+        let maybe: Option<http.ClientRequest> = try req.with_bearer(config.key)
+        let .Some(signed) = maybe else { fail ApiError {status:502,message:"Invalid LLM credentials."} }
+        req = signed
+    }
+    let response: Option<poc.transport.HttpResult> = try { provide { http.TlsNone } { poc.transport.http_request(req,1048576)? } }
+    let .Some(result) = response else { fail ApiError {status:502,message:"LLM connection failed, timed out, or exceeded size limit."} }
+    if result.status<200 || result.status>=300 { fail ApiError {status:502,message:"LLM returned HTTP ${result.status}."} }
+    let value: Option<T> = try std.json.decode_bytes<T>(result.body)
+    let .Some(decoded)=value else { fail ApiError {status:502,message:"LLM returned invalid JSON."} }
+    decoded
+}
+pub fn llm_info(config: LlmConfig, catalog: [Provider]) -> LlmInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ApiError } {
+    let routes = draft_routes(catalog)?
+    let .Some(base)=config.base else { return LlmInfo {configured:false,models:[],routes,error:config.error.clone()} }
+    let models: Vec<str>=[]
+    let error: Option<str>=.None
+    let response = llm_request<DiscoveredModels>(http.ClientRequest.get("$base/models"),config,10000) catch { ApiError {message,..} => { error=.Some(message); DiscoveredModels {data:[]} } }
+    for m in response.data { if !m.id.is_empty() && m.id.len()<=200 && !models.contains(m.id) && models.len()<2000 { models.push(m.id.clone()) } }
+    if models.is_empty() && error.is_none() { error=.Some("No LLM models advertised.") }
+    if !config.fallback.is_empty() && config.fallback.len()<=200 && !models.contains(config.fallback) { models.push(config.fallback.clone()) }
+    LlmInfo {configured:true,models,routes,error}
+}
+pub fn llm_draft(config: LlmConfig, catalog: [Provider], input: DraftInput) -> DraftResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { ApiError } {
+    let .Some(base)=config.base else { fail ApiError {status:400,message:(config.error ?? "Configure a local LLM in Portainer first.").clone()} }
+    let info=llm_info(config,catalog)?
+    if !info.models.contains(input.model) { fail ApiError {status:400,message:"Choose an advertised or administrator-configured LLM model."} }
+    if input.topic.trim().is_empty() || utf16_len(input.topic)>4000 || input.turns<2 || input.turns>30 || input.characters.is_empty() || input.characters.len()>30 { fail ApiError {status:400,message:"Enter a premise, 2–30 turns and 1–30 characters."} }
+    let plans: Vec<Plan>=[]
+    let chars: Vec<PromptCharacter>=[]
+    let ids: Vec<str>=[]
+    for c in input.characters {
+        if !safe_id(c.id) || ids.contains(c.id) || c.name.trim().is_empty() || utf16_len(c.name)>100 || utf16_len(c.personality)>1000 || c.routes.is_empty() || c.routes.len()>50 { fail ApiError {status:400,message:"Each character needs a name and a valid language route."} }
+        ids.push(c.id.clone())
+        let selected: Vec<DraftRoute>=[]
+        let langs: Vec<str>=[]
+        for id in c.routes {
+            let route: Option<DraftRoute>=.None
+            for r in info.routes { if r.id==id { route=.Some(r.clone()); break } }
+            let .Some(r)=route else { fail ApiError {status:400,message:"Choose one currently available voice route per character language."} }
+            if langs.contains(r.language) { fail ApiError {status:400,message:"Choose one currently available voice route per character language."} }
+            langs.push(r.language.clone()); selected.push(r)
+        }
+        plans.push(Plan {id:c.id.clone(),routes:selected})
+        chars.push(PromptCharacter {id:c.id.clone(),name:c.name.clone(),personality:c.personality.clone(),languages:langs})
+    }
+    let prompt=std.json.encode(Prompt {premise:input.topic.clone(),turns:input.turns,characters:chars})
+    let sys=r#"Write an editable dialogue draft. Return only one JSON object with the shape {"lines":[{"character_id":"existing character id","language":"allowed language tag","text":"spoken text"}]}. Use only the given character IDs and a language from that character's allowed list. Write actual spoken text in the indicated language, not a translation or language label. Mix languages between lines when appropriate. Use exactly the requested number of turns. Keep each line under 600 characters. No stage directions, SSML, tool calls or prose outside JSON."#
+    let req=http.ClientRequest.post("$base/chat/completions").with_json_body(std.json.encode(Completion {model:input.model.clone(),stream:false,max_tokens:8192,messages:[Message {role:"system",content:sys},Message {role:"user",content:prompt}]}))
+    let response=llm_request<CompletionResponse>(req,config,90000)?
+    if response.choices.is_empty() { fail ApiError {status:502,message:"LLM did not return a text draft."} }
+    let content=response.choices[0].message.content.trim()
+    let cleaned=content.clone()
+    if content.starts_with("```") && content.ends_with("```") && content.len()>6 {
+        let offset = if content.starts_with("```json") {7} else {3}
+        cleaned=content[offset..content.len()-3].trim().clone()
+    }
+    let raw: Option<DraftRaw>=try std.json.decode<DraftRaw>(cleaned)
+    let .Some(parsed)=raw else { fail ApiError {status:502,message:"LLM did not return valid dialogue JSON."} }
+    if parsed.lines.is_empty() || parsed.lines.len()>input.turns { fail ApiError {status:502,message:"LLM returned an invalid number of dialogue lines."} }
+    let lines: Vec<DraftLine>=[]
+    let total: u64=0
+    for l in parsed.lines {
+        if l.text.trim().is_empty() || utf16_len(l.text)>4096 { fail ApiError {status:502,message:"LLM returned an invalid dialogue line."} }
+        total+=utf16_len(l.text)
+        let settings: Option<Settings>=.None
+        for plan in plans { if plan.id==l.character_id { for r in plan.routes { if r.language==l.language {settings=.Some(r.settings.clone());break} }; break } }
+        let .Some(s)=settings else { fail ApiError {status:502,message:"LLM invented a character or language outside the chosen routes. No draft was applied."} }
+        lines.push(DraftLine {character:l.character_id.clone(),language:l.language.clone(),text:l.text.clone(),override:s})
+    }
+    if total>48000 { fail ApiError {status:502,message:"LLM draft exceeds dialogue size limit."} }
+    DraftResult {lines,model:input.model.clone()}
+}
+
+test "draft routes follow arbitrary discovered checkpoint languages" {
+    let c=Connection {models:[Model {id:"m-sv",languages:["sv"],source:"openai"}],voices:[Voice {name:"A",languages:["sv"],source:"wyoming"},Voice {name:"B",languages:["en"],source:"wyoming"},Voice {name:"C",languages:[],source:"unknown"}]}
+    let w=Connection {voices:[Voice {name:"A",languages:["sv"],source:"wyoming"},Voice {name:"B",languages:["en"],source:"wyoming"}]}
+    let catalog: Vec<Provider>=[Provider {id:"custom",name:"Custom",kind:"phonon",openai:.Some(c),wyoming:.Some(w),manualLanguages:[]}]
+    let routes=draft_routes(catalog)?
+    assert routes.len()==3
+    for route in routes { assert route.language=="sv" && route.settings.voice!="B" }
+    assert llm_config("https://example.org/v1","","").error.is_some()
+    assert llm_config("","","").error.is_none()
+}
