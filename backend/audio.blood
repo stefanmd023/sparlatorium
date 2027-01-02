@@ -1,0 +1,111 @@
+/// Native audio normalization for the studio. Canonical recording format is
+/// 24 kHz mono signed 16-bit PCM WAV. The common Phonon path is lossless.
+namespace poc.sound
+
+pub const HOST_RATE: u32 = 24000
+pub const MAX_FRAMES: u64 = 4320000
+pub struct SoundError { pub message: str }
+pub struct Recording { pub wav: Vec<u8>, pub frames: u64 }
+
+fn unpack16(raw: [u8]) -> Vec<i16> fails { SoundError } {
+    if raw.len() % 2 != 0 { fail SoundError { message: "Unaligned PCM" } }
+    let samples: Vec<i16> = Vec.with_capacity(raw.len() / 2)
+    for i in 0..raw.len() / 2 {
+        let n = raw[i * 2].to_i64() + raw[i * 2 + 1].to_i64() * 256
+        samples.push((if n >= 32768 { n - 65536 } else { n }).to_i16())
+    }
+    samples
+}
+
+fn canonical(samples: [i16]) -> Recording fails { SoundError, audio.Error } {
+    if samples.is_empty() || samples.len() > MAX_FRAMES { fail SoundError { message: "Audio must be between 0 and 180 seconds" } }
+    Recording { wav: audio.encode_wav_pcm16(samples, HOST_RATE, 1u16)?, frames: samples.len() }
+}
+
+fn from_mono(samples: [f32], rate: u32) -> Recording fails { SoundError, audio.Error } {
+    if rate < 8000 || rate > 96000 || samples.is_empty() || samples.len() > rate.to_u64() * 180 {
+        fail SoundError { message: "Unsupported sample rate or duration" }
+    }
+    if rate == HOST_RATE {
+        return Recording { wav: audio.encode_wav_mono_i16(samples, HOST_RATE)?, frames: samples.len() }
+    }
+    let frames = audio.resampled_frames(samples.len(), rate, HOST_RATE)
+    if frames > MAX_FRAMES || frames == 0 { fail SoundError { message: "Invalid resampled duration" } }
+    let resampler = audio.MonoResampler.new(rate, HOST_RATE)
+    let output: Vec<f32> = Vec.filled(frames + 256, 0.0f32)
+    let progress = resampler.process(samples, mut output)
+    if progress.consumed != samples.len() { fail SoundError { message: "Resampler did not consume input" } }
+    let tail = resampler.flush(mut output[progress.written..output.len()])
+    if progress.written + tail != frames { fail SoundError { message: "Invalid resampled frame count" } }
+    Recording { wav: audio.encode_wav_mono_i16(output[0..frames], HOST_RATE)?, frames }
+}
+
+pub fn pcm(raw: [u8], rate: u64, width: u64, channels: u64) -> Recording fails { SoundError, audio.Error } {
+    if channels < 1 || channels > 8 || width < 1 || width > 4 || rate < 8000 || rate > 96000 || raw.is_empty() {
+        fail SoundError { message: "Unsupported PCM format" }
+    }
+    let stride = width * channels
+    if raw.len() % stride != 0 || raw.len() / stride > rate * 180 { fail SoundError { message: "Unaligned or oversized PCM" } }
+    if width == 2 && channels == 1 && rate == HOST_RATE.to_u64() {
+        return canonical(unpack16(raw)?)?
+    }
+    let frames = raw.len() / stride
+    let mono: Vec<f32> = Vec.with_capacity(frames)
+    let range = match width { 1 => 128i64, 2 => 32768i64, 3 => 8388608i64, _ => 2147483648i64 }
+    for i in 0..frames {
+        let sum: f64 = 0.0
+        for c in 0..channels {
+            let pos = i * stride + c * width
+            let x: i64 = 0
+            let factor: i64 = 1
+            for b in 0..width { x += raw[pos + b].to_i64() * factor; factor *= 256 }
+            // Wyoming width=1 is unsigned PCM, wider formats are signed LE.
+            let signed = if width == 1 { x - 128 } else { if x >= range { x - range * 2 } else { x } }
+            sum += signed.to_f64() / range.to_f64()
+        }
+        mono.push((sum / channels.to_f64()).to_f32())
+    }
+    from_mono(mono, rate.to_u32())?
+}
+
+pub fn wav(raw: [u8]) -> Recording fails { SoundError, audio.Error } {
+    let clip = audio.decode_wav_mono(raw)?
+    from_mono(clip.samples, clip.sample_rate)?
+}
+
+/// The mixing input is a studio-produced WAV, so its header has known shape.
+/// Validate header and sample alignment before accepting it; no implicit lossy re-encode.
+pub fn append_canonical(mut samples: Vec<i16>, raw: [u8]) fails { SoundError } {
+    if raw.len() < 44 || raw[0..4] != b"RIFF" || raw[8..16] != b"WAVEfmt " || raw[36..40] != b"data" || raw[20..24] != [1u8, 0u8, 1u8, 0u8] || raw[24..28] != [192u8, 93u8, 0u8, 0u8] || raw[34..36] != [16u8, 0u8] {
+        fail SoundError { message: "Invalid canonical recording" }
+    }
+    let data_size = raw[40].to_u64() + raw[41].to_u64() * 256 + raw[42].to_u64() * 65536 + raw[43].to_u64() * 16777216
+    if data_size != raw.len() - 44 || data_size % 2 != 0 || samples.len() + data_size / 2 > MAX_FRAMES {
+        fail SoundError { message: "Invalid canonical recording length or mix exceeds 180 seconds" }
+    }
+    let part = unpack16(raw[44..raw.len()])?
+    for sample in part { samples.push(sample) }
+}
+
+pub fn mix_samples(samples: [i16]) -> Recording fails { SoundError, audio.Error } { canonical(samples)? }
+
+pub fn duration(frames: u64) -> f64 { frames.to_f64() / HOST_RATE.to_f64() }
+
+test "studio native PCM path is byte exact and mix keeps signed samples" {
+    let raw: Vec<u8> = [0u8,128u8,0u8,0u8,255u8,127u8]
+    let record = pcm(raw,24000,2,1)?
+    assert record.frames == 3 && record.wav[44..50] == raw
+    let samples: Vec<i16> = []
+    append_canonical(mut samples,record.wav)?
+    append_canonical(mut samples,record.wav)?
+    let mix = mix_samples(samples)?
+    assert mix.frames == 6 && mix.wav[44..50] == raw && mix.wav[50..56] == raw
+}
+
+test "studio native PCM path converts other formats and rejects bad alignment" {
+    let raw: Vec<u8> = Vec.filled(3200,128u8)
+    let converted = pcm(raw,16000,1,1)?
+    assert converted.frames == 4800
+    let bad: Option<Recording> = try pcm([0u8],24000,2,1)
+    assert bad.is_none()
+}

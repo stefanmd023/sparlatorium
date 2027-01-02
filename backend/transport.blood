@@ -1,0 +1,140 @@
+/// Reusable, in-process protocol transport. No temp files or subprocesses.
+namespace poc.transport
+
+pub struct TransportError { pub message: str }
+
+pub struct HttpResult {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub first_ms: u64,
+    pub elapsed_ms: u64,
+    pub chunks: u64,
+}
+
+pub fn http_request(req: http.ClientRequest, limit: u64) -> HttpResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { http.ClientError } {
+    let start = std.perf.now_ns()
+    let stream = http.HttpStream.open(req, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(limit) })?
+    defer http.HttpStream.close(move stream)
+    let status = stream.status()
+    let bytes = std.bytes.Bytes.new()
+    let chunks: u64 = 0
+    let first_ms: u64 = 0
+    while !stream.is_done() {
+        let .Some(chunk) = stream.next_chunk()? else { break }
+        if chunks == 0 { first_ms = (std.perf.now_ns() - start) / 1000000 }
+        bytes.push_bytes(chunk)
+        chunks += 1
+    }
+    let elapsed = (std.perf.now_ns() - start) / 1000000
+    HttpResult { status, body: std.bytes.Bytes.into_vec(move bytes), first_ms, elapsed_ms: elapsed, chunks }
+}
+
+pub fn http_request_ok(req: http.ClientRequest, limit: u64) -> HttpResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { http.ClientError, TransportError } {
+    let response = http_request(req, limit)?
+    if response.status < 200 || response.status >= 300 || response.body.is_empty() {
+        fail TransportError { message: "Upstream HTTP ${response.status} or empty response" }
+    }
+    response
+}
+
+fn exact(fd: std.os.Fd, count: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, TransportError } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < count {
+        if std.sys.Net.recv_upto(fd, mut bytes, count - bytes.len())? == 0 {
+            fail TransportError { message: "truncated Wyoming event" }
+        }
+    }
+    bytes
+}
+
+struct Event { kind: str, data: str, payload: Vec<u8> }
+
+fn event(fd: std.os.Fd) -> Event needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad, TransportError } {
+    let header = std.bytes.Bytes.new()
+    while header.len() < 16384 {
+        if std.sys.Net.recv_upto(fd, mut header, 1)? == 0 { fail TransportError { message: "unexpected Wyoming EOF" } }
+        if header.byte(header.len() - 1) == 10 { break }
+    }
+    if header.byte(header.len() - 1) != 10 { fail TransportError { message: "Wyoming header too large" } }
+    let c = std.json.Cursor.new(header.view_of())
+    let kind = c.field("type")?.as_str()?
+    let n = c.u64_or("data_length", 0)?
+    let m = c.u64_or("payload_length", 0)?
+    if n > 1048576 || m > 4194304 { fail TransportError { message: "Wyoming event too large" } }
+    let data = "{}"
+    if n > 0 {
+        let raw = exact(fd, n)?
+        data = raw.to_str()?
+    } else {
+        if c.get_field("data")? is .Some(inline_data) {
+            let raw = std.bytes.Bytes.new()
+            raw.push_bytes(inline_data.raw()?)
+            data = raw.to_str()?
+        }
+    }
+    let payload = exact(fd, m)?
+    Event { kind: kind, data: data, payload: std.bytes.Bytes.into_vec(move payload) }
+}
+
+pub struct WyomingResult {
+    pub pcm: Vec<u8>,
+    pub rate: u64,
+    pub width: u64,
+    pub channels: u64,
+    pub first_ms: u64,
+    pub elapsed_ms: u64,
+    pub chunks: u64,
+}
+
+pub fn wy_info(target: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad, TransportError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.parse(target)?, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "{\"type\":\"describe\"}\n")?
+    let e = event(fd)?
+    if e.kind != "info" { fail TransportError { message: "expected Wyoming info" } }
+    e.data.clone()
+}
+
+pub fn wy_speak(target: str, body: str) -> WyomingResult needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad, TransportError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.parse(target)?, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let n = body.len()
+    std.sys.Net.send(fd, "{\"type\":\"synthesize\",\"data_length\":${n}}\n")?
+    std.sys.Net.send(fd, body)?
+    let audio = std.bytes.Bytes.new()
+    let started = false
+    let rate: u64 = 0
+    let width: u64 = 0
+    let channels: u64 = 0
+    let start = std.perf.now_ns()
+    let chunks: u64 = 0
+    let first_ms: u64 = 0
+    while true {
+        let e = event(fd)?
+        if e.kind == "audio-start" {
+            if started { fail TransportError { message: "duplicate audio-start" } }
+            let meta = std.json.Cursor.new(e.data)
+            rate = meta.field("rate")?.as_u64()?
+            width = meta.field("width")?.as_u64()?
+            channels = meta.field("channels")?.as_u64()?
+            if rate == 0 || width == 0 || channels == 0 { fail TransportError { message: "invalid audio format" } }
+            started = true
+        } else if e.kind == "audio-chunk" {
+            if !started || audio.len() + e.payload.len() > 32 * 1024 * 1024 { fail TransportError { message: "invalid or oversized audio stream" } }
+            let meta = std.json.Cursor.new(e.data)
+            if meta.u64_or("rate", rate)? != rate || meta.u64_or("width", width)? != width || meta.u64_or("channels", channels)? != channels {
+                fail TransportError { message: "Wyoming audio format changed" }
+            }
+            if chunks == 0 { first_ms = (std.perf.now_ns() - start) / 1000000 }
+            audio.push_bytes(e.payload)
+            chunks += 1
+        } else if e.kind == "audio-stop" {
+            if !started || audio.len() == 0 { fail TransportError { message: "no Wyoming audio" } }
+            break
+        } else {
+            fail TransportError { message: "unexpected Wyoming event" }
+        }
+    }
+    let elapsed = (std.perf.now_ns() - start) / 1000000
+    WyomingResult { pcm: std.bytes.Bytes.into_vec(move audio), rate, width, channels, first_ms, elapsed_ms: elapsed, chunks }
+}

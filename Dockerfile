@@ -8,15 +8,15 @@ COPY backend/*.blood backend/package.lock ./
 RUN blood pkg fetch && blood check && blood test && blood build poc.live.main -o /sparlatorium-blood-live
 
 FROM blood-build AS compatibility-build
-RUN blood build poc.main -o /sparlatorium-blood-poc && blood build poc.compat.main -o /sparlatorium-blood-compat
+RUN blood build poc.main -o /sparlatorium-blood-poc && blood build poc.compat.main -o /sparlatorium-blood-compat && blood build poc.nativecheck.main -o /sparlatorium-blood-nativecheck
 
 FROM debian:trixie-slim AS compatibility
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg python3 ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY --from=compatibility-build /sparlatorium-blood-live /sparlatorium-blood-poc /sparlatorium-blood-compat /usr/local/bin/
+COPY --from=compatibility-build /sparlatorium-blood-live /sparlatorium-blood-poc /sparlatorium-blood-compat /sparlatorium-blood-nativecheck /usr/local/bin/
 COPY experiments/blood-poc/mock_services.py experiments/blood-poc/probe_phonon.py experiments/blood-poc/run_fixture.sh ./
-COPY backend/tests/compatibility.py ./
-CMD ["sh", "-c", "sh run_fixture.sh && python3 compatibility.py"]
+COPY backend/tests/compatibility.py backend/tests/nativecheck.sh ./
+CMD ["sh", "-c", "sh run_fixture.sh && python3 compatibility.py && sh nativecheck.sh"]
 
 FROM node:24-trixie-slim AS web-build
 WORKDIR /app

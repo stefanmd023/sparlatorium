@@ -1,3 +1,4 @@
+/// Compatibility CLI calls the same transport library used by the native backend.
 namespace poc.live
 
 struct ProbeError { message: str }
@@ -11,72 +12,18 @@ fn argument(i: u64) -> str needs { std.sys.Env, std.sys.Stdio } fails { ProbeErr
 }
 
 fn download(req: http.ClientRequest, path: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.Tls, http.HostLookup } fails { http.ClientError, std.sys.IoError, ProbeError } {
-    let start = std.perf.now_ns()
-    let stream = http.HttpStream.open(req, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(32 * 1024 * 1024) })?
-    defer http.HttpStream.close(move stream)
-    let status = stream.status()
-    let bytes = std.bytes.Bytes.new()
-    let chunks: u64 = 0
-    while !stream.is_done() {
-        let .Some(chunk) = stream.next_chunk()? else { break }
-        if chunks == 0 {
-            let first_ms = (std.perf.now_ns() - start) / 1000000
-            std.sys.Stdio.write_out("First body chunk: ${first_ms} ms\n")?
-        }
-        bytes.push_bytes(chunk)
-        chunks += 1
-    }
-    let count = bytes.len()
-    let elapsed = (std.perf.now_ns() - start) / 1000000
-    std.sys.Stdio.write_out("HTTP ${status}; ${count} bytes, ${chunks} chunks, ${elapsed} ms\n")?
-    if status < 200 || status >= 300 {
-        std.sys.Fs.write("${path}.error", std.bytes.Bytes.into_vec(move bytes))?
+    let result = poc.transport.http_request(req, 32 * 1024 * 1024)?
+    let count = result.body.len()
+    std.sys.Stdio.write_out("First body chunk: ${result.first_ms} ms\nHTTP ${result.status}; ${count} bytes, ${result.chunks} chunks, ${result.elapsed_ms} ms\n")?
+    if result.status < 200 || result.status >= 300 {
+        std.sys.Fs.write("${path}.error", result.body)?
         fail ProbeError { message: "HTTP request failed; response saved with .error suffix" }
     }
     if count == 0 { fail ProbeError { message: "empty response" } }
-    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes))?
+    std.sys.Fs.write(path, result.body)?
 }
 
-fn exact(fd: std.os.Fd, count: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, ProbeError } {
-    let bytes = std.bytes.Bytes.new()
-    while bytes.len() < count {
-        if std.sys.Net.recv_upto(fd, mut bytes, count - bytes.len())? == 0 {
-            fail ProbeError { message: "truncated Wyoming event" }
-        }
-    }
-    bytes
-}
-
-struct Event { kind: str, data: str, payload: Vec<u8> }
-
-fn event(fd: std.os.Fd) -> Event needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad, ProbeError } {
-    let header = std.bytes.Bytes.new()
-    while header.len() < 16384 {
-        if std.sys.Net.recv_upto(fd, mut header, 1)? == 0 { fail ProbeError { message: "unexpected Wyoming EOF" } }
-        if header.byte(header.len() - 1) == 10 { break }
-    }
-    if header.byte(header.len() - 1) != 10 { fail ProbeError { message: "Wyoming header too large" } }
-    let c = std.json.Cursor.new(header.view_of())
-    let kind = c.field("type")?.as_str()?
-    let n = c.u64_or("data_length", 0)?
-    let m = c.u64_or("payload_length", 0)?
-    if n > 1048576 || m > 4194304 { fail ProbeError { message: "Wyoming event too large" } }
-    let data = "{}"
-    if n > 0 {
-        let raw = exact(fd, n)?
-        data = raw.to_str()?
-    } else {
-        if c.get_field("data")? is .Some(inline_data) {
-            let raw = std.bytes.Bytes.new()
-            raw.push_bytes(inline_data.raw()?)
-            data = raw.to_str()?
-        }
-    }
-    let payload = exact(fd, m)?
-    Event { kind: kind, data: data, payload: std.bytes.Bytes.into_vec(move payload) }
-}
-
-pub fn main() fails { http.ClientError, std.sys.IoError, std.Malformed, std.json.Bad, ProbeError } {
+pub fn main() fails { http.ClientError, std.sys.IoError, std.Malformed, std.json.Bad, ProbeError, poc.transport.TransportError } {
     provide { std.sys.Host, http.TlsNone, http.DnsLookup } {
         let mode = argument(1)?
         let target = argument(2)?
@@ -85,68 +32,17 @@ pub fn main() fails { http.ClientError, std.sys.IoError, std.Malformed, std.json
         } else if mode == "post" {
             let body = std.sys.Fs.read_text(argument(3)?)?
             download(http.ClientRequest.post(target).with_json_body(body), argument(4)?)?
-        } else if mode == "wy-info" || mode == "wy-speak" {
-            let fd = std.sys.Net.connect(std.sys.SocketAddr.parse(target)?, .None)?
-            defer std.sys.Net.close_quiet(move fd)
-            if mode == "wy-info" {
-                std.sys.Net.send(fd, "{\"type\":\"describe\"}\n")?
-                let e = event(fd)?
-                if e.kind != "info" { fail ProbeError { message: "expected Wyoming info" } }
-                let bytes = std.bytes.Bytes.new()
-                bytes.push_bytes(e.data)
-                std.sys.Fs.write(argument(3)?, std.bytes.Bytes.into_vec(move bytes))?
-                std.sys.Stdio.write_out("Wyoming discovery received\n")?
-            } else {
-                let body = std.sys.Fs.read_text(argument(3)?)?
-                let n = body.len()
-                std.sys.Net.send(fd, "{\"type\":\"synthesize\",\"data_length\":${n}}\n")?
-                std.sys.Net.send(fd, body)?
-                let audio = std.bytes.Bytes.new()
-                let started = false
-                let rate: u64 = 0
-                let width: u64 = 0
-                let channels: u64 = 0
-                let start = std.perf.now_ns()
-                let chunks: u64 = 0
-                while true {
-                    let e = event(fd)?
-                    if e.kind == "audio-start" {
-                        if started { fail ProbeError { message: "duplicate audio-start" } }
-                        let meta = std.json.Cursor.new(e.data)
-                        rate = meta.field("rate")?.as_u64()?
-                        width = meta.field("width")?.as_u64()?
-                        channels = meta.field("channels")?.as_u64()?
-                        if rate == 0 || width == 0 || channels == 0 { fail ProbeError { message: "invalid audio format" } }
-                        started = true
-                    } else if e.kind == "audio-chunk" {
-                        if !started || audio.len() + e.payload.len() > 32 * 1024 * 1024 { fail ProbeError { message: "invalid or oversized audio stream" } }
-                        let meta = std.json.Cursor.new(e.data)
-                        if meta.u64_or("rate", rate)? != rate || meta.u64_or("width", width)? != width || meta.u64_or("channels", channels)? != channels {
-                            fail ProbeError { message: "Wyoming audio format changed" }
-                        }
-                        if chunks == 0 {
-                            let first_ms = (std.perf.now_ns() - start) / 1000000
-                            std.sys.Stdio.write_out("First audio chunk: ${first_ms} ms\n")?
-                        }
-                        audio.push_bytes(e.payload)
-                        chunks += 1
-                    } else if e.kind == "audio-stop" {
-                        if !started || audio.len() == 0 { fail ProbeError { message: "no Wyoming audio" } }
-                        break
-                    } else {
-                        std.sys.Stdio.eprintln("Unexpected Wyoming event: ${e.kind}")
-                        fail ProbeError { message: "unexpected Wyoming event" }
-                    }
-                }
-                let elapsed = (std.perf.now_ns() - start) / 1000000
-                let count = audio.len()
-                std.sys.Stdio.write_out("Wyoming: ${count} bytes, ${chunks} chunks, ${rate} Hz, ${width} bytes/sample, ${channels} channels, ${elapsed} ms\n")?
-                let path = argument(4)?
-                std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move audio))?
-                let metadata = std.bytes.Bytes.new()
-                metadata.push_bytes("{\"rate\":${rate},\"width\":${width},\"channels\":${channels}}")
-                std.sys.Fs.write("${path}.json", std.bytes.Bytes.into_vec(move metadata))?
-            }
+        } else if mode == "wy-info" {
+            let info = poc.transport.wy_info(target)?
+            std.sys.Fs.write(argument(3)?, std.bytes.of_str(info))?
+            std.sys.Stdio.write_out("Wyoming discovery received\n")?
+        } else if mode == "wy-speak" {
+            let body = std.sys.Fs.read_text(argument(3)?)?
+            let result = poc.transport.wy_speak(target, body)?
+            let path = argument(4)?
+            std.sys.Stdio.write_out("First audio chunk: ${result.first_ms} ms\nWyoming: ${result.pcm.len()} bytes, ${result.chunks} chunks, ${result.rate} Hz, ${result.width} bytes/sample, ${result.channels} channels, ${result.elapsed_ms} ms\n")?
+            std.sys.Fs.write("${path}.json", std.bytes.of_str("{\"rate\":${result.rate},\"width\":${result.width},\"channels\":${result.channels}}"))?
+            std.sys.Fs.write(path, result.pcm)?
         } else {
             fail ProbeError { message: "unknown mode" }
         }

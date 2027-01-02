@@ -53,9 +53,24 @@ Blood 0.0.30 native Linux amd64: compiler check and seven Blood unit tests
 passed; old transport/mock fixture returned byte-identical PCM; the native
 HTTP/LLM/cancellation/request-gate/shutdown harness passed. React typecheck
 and build succeeded; all seven existing JavaScript application regression
-tests passed against the upgraded transport. Docker CI, real 48-case Phonon
-probe, actual LLM (if configured), and comparative live performance remain
-separate deployment checks.
+tests passed against the upgraded transport. The compatibility CI also succeeded, and the strict live Phonon probe on
+docker01 passed all 48 cases for EN/IT/KO over OpenAI and Wyoming
+(`/data/sparlatorium-compat/probe-14i684pk`, operator-reported 2027-01-02).
+This establishes transport compatibility, including experimental language
+requests, not pronunciation quality. An actual configured LLM smoke test
+and comparative live performance remain unverified.
+
+## Phase 2 migration (work in progress)
+
+The production-intended native modules are under this same backend root:
+`transport.blood` (in-process HTTP and Wyoming), `providers.blood` (configured
+endpoint validation and dynamic discovery), `audio.blood` (PCM/WAV normalization
+and concatenation), and `speech.blood` (native synthesis orchestration).
+The existing transport CLI delegates to the shared transport module.
+`nativecheck.blood` exercises those adapters against multilingual loopback
+fixtures. The current gateway remains Node.js until the native routes,
+persistence, LLM and full application regression tests are complete.
+This checkpoint is not a deployable Blood-only backend.
 
 ## Phase 1 acceptance criteria
 

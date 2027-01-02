@@ -1,0 +1,23 @@
+/// Loopback-only regression executable for native application building blocks.
+namespace poc.nativecheck
+
+pub fn main() fails { poc.studio.ApiError, std.json.Bad, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let config = poc.studio.parse_config(r#"[{"id":"fixture","name":"Fixture","kind":"phonon","openai":"http://127.0.0.1:18765/v1","wyoming":"127.0.0.1:18766"}]"#)?
+        let p = poc.studio.discover_one(config[0])
+        let .Some(open) = p.openai else { fail poc.studio.ApiError {status:500,message:"OpenAI discovery missing"} }
+        let .Some(wy) = p.wyoming else { fail poc.studio.ApiError {status:500,message:"Wyoming discovery missing"} }
+        assert open.errors.is_empty() && wy.errors.is_empty()
+        assert open.models.len() == 3 && open.voices.len() == 3 && wy.voices.len() == 3
+        assert open.voices[1].languages.contains("it") && open.voices[2].languages.contains("ko")
+        let config2 = config.clone()
+        let input = poc.studio.SpeechInput {provider:"fixture",protocol:"openai",model:"demo",voice:"demo",language:"en",text:"test"}
+        let result = poc.studio.synthesize(input,config,[p.clone()])?
+        assert result.recording.frames == 2400
+        assert result.recording.wav[44..result.recording.wav.len()] == Vec.filled(4800,0u8)
+        let wyinput = poc.studio.SpeechInput {provider:"fixture",protocol:"wyoming",voice:"demo",language:"en",text:"test"}
+        let other = poc.studio.synthesize(wyinput,config2,[p])?
+        assert other.recording.wav == result.recording.wav
+        std.sys.Stdio.write_out("PASS native multilingual discovery, OpenAI and Wyoming synthesis, byte-identical WAV\n")?
+    }
+}

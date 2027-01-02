@@ -1,0 +1,245 @@
+/// Provider configuration, dynamic discovery and routing validation.
+namespace poc.studio
+
+pub struct ApiError { pub status: u16, pub message: str }
+
+@derive(std.Json)
+pub struct ProviderConfig {
+    pub id: str, pub name: str,
+    pub kind: str = "generic",
+    pub openai: Option<str> = .None,
+    pub wyoming: Option<str> = .None,
+    pub manualVoices: Vec<str> = [], pub manualModels: Vec<str> = [], pub manualLanguages: Vec<str> = [],
+}
+@derive(std.Json)
+pub struct Voice { pub name: str, pub languages: Vec<str>, pub source: str }
+@derive(std.Json)
+pub struct Model { pub id: str, pub languages: Vec<str>, pub source: str }
+@derive(std.Json)
+pub struct Connection {
+    pub models: Vec<Model> = [], pub voices: Vec<Voice> = [], pub errors: Vec<str> = [],
+    @std.Json(omit_empty) pub version: Option<str> = .None,
+    @std.Json(omit_empty) pub streaming: Option<bool> = .None,
+}
+@derive(std.Json)
+pub struct Provider {
+    pub id: str, pub name: str, pub kind: str,
+    pub openai: Option<Connection>, pub wyoming: Option<Connection>,
+    pub manualLanguages: Vec<str>,
+}
+@derive(std.Json)
+pub struct Settings { pub provider: str, pub protocol: str, pub model: str, pub voice: str, pub language: str, pub experimental: bool }
+@derive(std.Json)
+pub struct SpeechInput { pub provider: str, pub protocol: str, pub model: str = "", pub voice: str = "", pub language: str = "", pub experimental: bool = false, pub text: str }
+@derive(std.Json)
+struct OpenSpeech { model: str, voice: str, input: str, response_format: str, @std.Json(omit_empty) language: Option<str> = .None }
+@derive(std.Json)
+struct WyVoice { name: str, @std.Json(omit_empty) language: Option<str> = .None }
+@derive(std.Json)
+struct WySpeech { text: str, @std.Json(omit_empty) voice: Option<WyVoice> = .None }
+
+// Match the existing browser/JavaScript UTF-16 limits for multilingual input.
+fn utf16_len(s: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 128 || c >= 192 { count += if c >= 240 { 2 } else { 1 } }
+    }
+    count
+}
+pub fn safe_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95) { return false }
+    }
+    true
+}
+pub fn valid_lang(s: str) -> bool {
+    if s.is_empty() || s.len() > 35 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45) { return false }
+    }
+    true
+}
+fn canonical_uint(text: str, upper: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > 5 { return .None }
+    for i in 0..text.len() { if text.byte(i) < 48 || text.byte(i) > 57 { return .None } }
+    let x = std.num.parse_u64(text) ?? (upper + 1)
+    if x > upper || "$x" != text { return .None }
+    .Some(x)
+}
+pub fn private_ipv4(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    let nums: Vec<u64> = []
+    for p in parts { let .Some(n) = canonical_uint(p,255) else { return false }; nums.push(n) }
+    nums[0] == 127 || nums[0] == 10 || (nums[0] == 192 && nums[1] == 168) || (nums[0] == 172 && nums[1] >= 16 && nums[1] <= 31)
+}
+pub fn private_authority(authority: str, require_port: bool = false) -> bool {
+    let parts = authority.split(":")
+    if parts.len() == 1 { return !require_port && private_ipv4(parts[0]) }
+    if parts.len() != 2 || !private_ipv4(parts[0]) { return false }
+    (canonical_uint(parts[1],65535) ?? 0) > 0
+}
+pub fn normalize_base(input: str) -> Option<str> {
+    if !input.starts_with("http://") { return .None }
+    let base = if input.ends_with("/v1/") { input[0..input.len()-1].clone() } else { input.clone() }
+    if !base.ends_with("/v1") || base.len() < 11 { return .None }
+    let a = base[7..base.len()-3]
+    if !private_authority(a) { return .None }
+    .Some(base)
+}
+fn unique(strings: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in strings { if s.len() <= 200 && !out.contains(s) && out.len() < 2000 { out.push(s.clone()) } }
+    out
+}
+pub fn parse_config(raw: str) -> Vec<ProviderConfig> fails { ApiError, std.json.Bad } {
+    let values = std.json.decode<Vec<ProviderConfig>>(raw)?
+    if values.len() > 16 { fail ApiError { status: 400, message: "At most 16 providers are supported" } }
+    let out: Vec<ProviderConfig> = []
+    let ids: Vec<str> = []
+    for p in values {
+        if !safe_id(p.id) || ids.contains(p.id) || utf16_len(p.name) > 100 { fail ApiError { status:400, message:"Invalid or duplicate provider identity" } }
+        let open: Option<str> = .None
+        if p.openai is .Some(url) {
+            let .Some(normalized) = normalize_base(url) else { fail ApiError {status:400,message:"OpenAI URL must be a private IPv4 HTTP endpoint ending in /v1"} }
+            open = .Some(normalized)
+        }
+        if p.wyoming is .Some(addr) {
+            if !private_authority(addr,true) { fail ApiError {status:400,message:"Wyoming must be private IPv4:port"} }
+        }
+        if open.is_none() && p.wyoming.is_none() { fail ApiError {status:400,message:"A provider needs an endpoint"} }
+        ids.push(p.id.clone())
+        out.push(ProviderConfig {id:p.id.clone(), name:p.name.clone(), kind:if p.kind=="phonon" {"phonon"} else {"generic"}, openai:open, wyoming:p.wyoming.clone(), manualVoices:unique(p.manualVoices), manualModels:unique(p.manualModels), manualLanguages:unique(p.manualLanguages)})
+    }
+    out
+}
+@derive(std.Json)
+struct RawModel { id: str, languages: Vec<str> = [] }
+@derive(std.Json)
+struct RawModels { data: Vec<RawModel> = [] }
+@derive(std.Json)
+struct RawVoices { voices: Vec<str> = [] }
+@derive(std.Json)
+struct WyRawVoice { name: str, installed: bool = true, languages: Vec<str> = [] }
+@derive(std.Json)
+struct WyTts { voices: Vec<WyRawVoice> = [], version: Option<str> = .None, supports_synthesize_streaming: bool = false }
+@derive(std.Json)
+struct WyInfo { tts: Vec<WyTts> = [] }
+
+fn get_json<T: std.Json>(url: str) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { http.ClientError, std.json.Bad, poc.transport.TransportError } {
+    let request = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms:10000, total_ms:10000, idle_ms:10000 })
+    provide { http.TlsNone } {
+        let reply = poc.transport.http_request_ok(request,1048576)?
+        std.json.decode_bytes<T>(reply.body)?
+    }
+}
+
+/// Separate discovery failure per endpoint; manual overrides remain available.
+pub fn discover_one(p: ProviderConfig) -> Provider needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let advertised: Vec<Voice> = []
+    let wy: Option<Connection> = .None
+    if p.wyoming is .Some(addr) {
+        let errs: Vec<str> = []
+        let version: Option<str> = .None
+        let streaming: bool = false
+        let result: Option<WyInfo> = try { scope { race {
+            { let data = poc.transport.wy_info(addr)?; std.json.decode<WyInfo>(data)? },
+            { std.tasks.sleep(std.time.millis(10000))?; fail ApiError {status:502,message:"Wyoming discovery timeout"} },
+        } } }
+        if result is .Some(info) {
+            if info.tts.len() > 0 { version = info.tts[0].version.clone(); streaming = info.tts[0].supports_synthesize_streaming }
+            for t in info.tts { for v in t.voices { if v.installed && advertised.len()<2000 { advertised.push(Voice { name:v.name.clone(), languages:unique(v.languages), source:"wyoming" }) } } }
+        } else { errs.push("Wyoming discovery failed or timed out") }
+        wy = .Some(Connection { voices:advertised.clone(), errors:errs, version, streaming:.Some(streaming) })
+    }
+    let open: Option<Connection> = .None
+    if p.openai is .Some(base) {
+        let errors: Vec<str> = []
+        let models: Vec<Model> = []
+        let names: Vec<str> = []
+        let result: Option<RawModels> = try get_json<RawModels>("$base/models")
+        if result is .Some(r) { for m in r.data { if models.len()<2000 { models.push(Model {id:m.id.clone(), languages:unique(m.languages), source:"openai"}) } } }
+        else { errors.push("OpenAI model discovery failed") }
+        let result2: Option<RawVoices> = try get_json<RawVoices>("$base/audio/voices")
+        if result2 is .Some(r) { for v in r.voices { names.push(v.clone()) } }
+        else { errors.push("OpenAI voice discovery failed") }
+        for id in p.manualModels {
+            let found = false
+            for m in models { if m.id == id { found = true; break } }
+            if !found { models.push(Model {id:id.clone(),languages:p.manualLanguages.clone(),source:"manual"}) }
+        }
+        for name in p.manualVoices { names.push(name.clone()) }
+        let voices: Vec<Voice> = []
+        for name in unique(names) {
+            let langs: Vec<str> = []
+            let found = false
+            for v in advertised { if v.name==name { found=true; for lang in v.languages { langs.push(lang.clone()) } } }
+            voices.push(Voice {name:name.clone(),languages:unique(langs),source:if found {"wyoming metadata (same name)"} else {"unknown"}})
+        }
+        open = .Some(Connection { models, voices, errors })
+    }
+    Provider {id:p.id.clone(),name:p.name.clone(),kind:p.kind.clone(),openai:open,wyoming:wy,manualLanguages:p.manualLanguages.clone()}
+}
+
+pub fn settings(input: SpeechInput) -> Settings { Settings { provider:input.provider.clone(),protocol:input.protocol.clone(),model:input.model.clone(),voice:input.voice.clone(),language:input.language.clone(),experimental:input.experimental } }
+pub fn validate_speech(input: SpeechInput, providers: [ProviderConfig], catalog: [Provider]) -> ProviderConfig fails { ApiError } {
+    if input.text.trim().is_empty() || utf16_len(input.text)>4096 { fail ApiError {status:400,message:"Enter 1–4096 characters."} }
+    let p: Option<ProviderConfig> = .None
+    for item in providers { if item.id==input.provider { p=.Some(item.clone()); break } }
+    let .Some(provider)=p else { fail ApiError {status:400,message:"Choose a configured connection."} }
+    if (input.protocol!="openai" && input.protocol!="wyoming") || (input.protocol=="openai" && provider.openai.is_none()) || (input.protocol=="wyoming" && provider.wyoming.is_none()) { fail ApiError {status:400,message:"Choose a configured connection."} }
+    if utf16_len(input.model)>200 || utf16_len(input.voice)>200 || (!input.language.is_empty() && !valid_lang(input.language)) { fail ApiError {status:400,message:"Invalid model, voice or language."} }
+    if input.protocol=="openai" && (input.model.is_empty() || input.voice.is_empty()) { fail ApiError {status:400,message:"Model and voice are required."} }
+    if input.protocol=="openai" && provider.kind!="phonon" && !input.language.is_empty() { fail ApiError {status:400,message:"Generic OpenAI adapter has no verified language override."} }
+    if input.protocol=="wyoming" && !input.language.is_empty() && input.voice.is_empty() { fail ApiError {status:400,message:"Choose a voice for a Wyoming language override."} }
+    if !input.experimental {
+        for item in catalog {
+            if item.id!=provider.id { continue }
+            let connection = if input.protocol=="openai" {item.openai.clone()} else {item.wyoming.clone()}
+            if connection is .Some(c) {
+                let m_found = input.model.is_empty() || c.models.is_empty()
+                for m in c.models { if m.id==input.model { m_found=true; if !input.language.is_empty() && !m.languages.is_empty() && !m.languages.contains(input.language) { fail ApiError {status:400,message:"Language combination is not advertised. Enable experimental mode."} } } }
+                let v_found = input.voice.is_empty() || c.voices.is_empty()
+                for v in c.voices { if v.name==input.voice { v_found=true; if !input.language.is_empty() && !v.languages.is_empty() && !v.languages.contains(input.language) { fail ApiError {status:400,message:"Language combination is not advertised. Enable experimental mode."} } } }
+                if !m_found || !v_found { fail ApiError {status:400,message:"Model or voice not advertised. Enable experimental mode to override."} }
+            }
+        }
+    }
+    provider
+}
+
+pub fn request_body(input: SpeechInput, provider: ProviderConfig) -> str {
+    let lang: Option<str> = if input.language.is_empty() { .None } else { .Some(input.language.clone()) }
+    if input.protocol=="openai" {
+        std.json.encode(OpenSpeech {model:input.model.clone(),voice:input.voice.clone(),input:input.text.clone(),response_format:if provider.kind=="phonon" {"pcm"} else {"wav"},language:lang})
+    } else {
+        let voice: Option<WyVoice> = if input.voice.is_empty() {.None} else {.Some(WyVoice {name:input.voice.clone(),language:lang})}
+        std.json.encode(WySpeech {text:input.text.clone(),voice})
+    }
+}
+
+test "studio private endpoint validation rejects public and ambiguous URLs" {
+    assert normalize_base("http://127.0.0.1:8581/v1/") == .Some("http://127.0.0.1:8581/v1")
+    assert normalize_base("http://127.0.0.1@8.8.8.8/v1").is_none()
+    assert normalize_base("http://8.8.8.8/v1").is_none()
+    assert normalize_base("http://192.168.01.1/v1").is_none()
+    assert normalize_base("http://127.0.0.1:0/v1").is_none()
+    assert private_authority("172.31.0.1:10201",true)
+    assert !private_authority("172.32.0.1:10201",true)
+}
+test "studio default provider options and protocol request bodies are valid" {
+    let p = parse_config(r#"[{"id":"a","name":"A","openai":"http://127.0.0.1:8581/v1","kind":"phonon"}]"#)?
+    assert p.len()==1 && p[0].manualVoices.is_empty()
+    let input = SpeechInput {provider:"a",protocol:"openai",model:"demo",voice:"default",text:"hello"}
+    let body = request_body(input,p[0])
+    assert !body.contains("language") && body.contains("pcm")
+}
+
+test "studio multilingual input limits count UTF-16 units" {
+    assert utf16_len("Ciao 안녕 😀") == 10
+    assert utf16_len("é") == 1
+}
