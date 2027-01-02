@@ -5,3 +5,5 @@ data/
 backend/tests/__pycache__/
 backend/.blood/
 backend/fixture.*
+
+backend/tests/fixture.*

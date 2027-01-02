@@ -17,8 +17,7 @@ FROM debian:trixie-slim AS compatibility
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg python3 ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=compatibility-build /sparlatorium-blood-live /sparlatorium-blood-poc /sparlatorium-blood-compat /sparlatorium-blood-nativecheck /usr/local/bin/
-COPY experiments/blood-poc/mock_services.py experiments/blood-poc/probe_phonon.py experiments/blood-poc/run_fixture.sh ./
-COPY backend/tests/compatibility.py backend/tests/nativecheck.sh ./
+COPY backend/tests/mock_services.py backend/tests/probe_phonon.py backend/tests/run_fixture.sh backend/tests/compatibility.py backend/tests/nativecheck.sh ./
 CMD ["sh", "-c", "sh run_fixture.sh && python3 compatibility.py && sh nativecheck.sh"]
 
 FROM node:24-trixie-slim AS web-build
@@ -34,9 +33,9 @@ RUN groupadd --gid 10001 studio && useradd --uid 10001 --gid 10001 --system stud
 WORKDIR /app
 COPY --from=studio-build /sparlatorium-blood /usr/local/bin/sparlatorium-blood
 COPY --from=web-build /app/dist ./dist
-ENV DATA_DIR=/data DIST_DIR=/app/dist PORT=8091 BIND=0.0.0.0
+ENV DATA_DIR=/data DIST_DIR=/app/dist PORT=8090 BIND=0.0.0.0
 USER 10001:10001
-EXPOSE 8091
+EXPOSE 8090
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["sparlatorium-blood","healthcheck"]
 CMD ["sparlatorium-blood"]
 
@@ -48,7 +47,7 @@ COPY --from=runtime /usr/local/bin/sparlatorium-blood /usr/local/bin/sparlatoriu
 COPY --from=runtime /app/dist ./dist
 COPY app/tests ./tests
 COPY app/src/audition-cache.ts ./src/audition-cache.ts
-COPY experiments/blood-poc/mock_services.py /mock_services.py
+COPY backend/tests/mock_services.py /mock_services.py
 ENV MOCK_FILE=/mock_services.py STUDIO_BINARY=/usr/local/bin/sparlatorium-blood
 USER 10001:10001
 CMD ["node","--test","tests/integration.test.mjs","tests/audition-cache.test.mjs"]

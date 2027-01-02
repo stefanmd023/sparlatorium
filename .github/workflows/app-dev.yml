@@ -12,28 +12,49 @@ jobs:
   integration:
     if: github.ref == 'refs/heads/development'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
-      - name: Build integration test image
-        run: docker build --target test -t sparlatorium-test .
-      - name: Test real Blood protocol transport and web gateway
-        run: docker run --rm --network none sparlatorium-test
-      - name: Build production image
+      - name: Build native Blood compatibility image
+        run: docker build --target compatibility -t sparlatorium-blood-compat .
+      - name: Run compatibility gate (loopback only)
+        run: docker run --rm --network none sparlatorium-blood-compat
+      - name: Build native application regression image
+        run: docker build --target test -t sparlatorium-blood-gateway-test .
+      - name: Run existing application regression tests
+        run: docker run --rm --network none sparlatorium-blood-gateway-test
+
+      - name: Build Blood-only runtime
         run: |
           docker build --target production \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --label "org.opencontainers.image.version=dev-${GITHUB_SHA:0:12}" \
             -t sparlatorium:dev .
+      - name: Verify native runtime contains no Node, Python or FFmpeg
+        run: |
+          docker run --rm --network none --entrypoint sh sparlatorium:dev -ec '
+            for tool in node python3 ffmpeg blood; do
+              if command -v "$tool"; then echo "Unexpected runtime tool: $tool"; exit 1; fi
+            done
+            test "$(id -u)" = 10001
+            test -x /usr/local/bin/sparlatorium-blood
+          '
+          docker run -d --name blood-runtime-smoke --network none sparlatorium:dev
+          trap 'docker logs blood-runtime-smoke; docker rm -f blood-runtime-smoke' EXIT
+          for i in $(seq 1 30); do
+            if docker exec blood-runtime-smoke sparlatorium-blood healthcheck; then break; fi
+            sleep 1
+          done
+          docker exec blood-runtime-smoke sparlatorium-blood healthcheck
       - name: Authenticate to GHCR
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Publish tested image
+      - name: Publish tested development image
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker tag sparlatorium:dev "$IMAGE:dev-${GITHUB_SHA:0:12}"

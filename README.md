@@ -14,21 +14,21 @@ No hardcoded language or voice catalogue; no cloud dependency for normal operati
 
 ## Docker / Portainer
 
-Blood migration candidate: `ghcr.io/stefanmd023/sparlatorium:blood-dev` (Linux amd64, published after compatibility, application, and runtime checks pass). The original `dev` image and development branch are unaffected.
+Development image: `ghcr.io/stefanmd023/sparlatorium:dev` (Linux amd64). Blood is now the primary backend; images are published from `development` only after compatibility, application and runtime checks pass.
 
 - [Portainer deployment and endpoint configuration](DEVELOPMENT.md#deploy-with-portainer-recommended)
 - [Repository source-build Compose](compose.yaml)
 - [Optional local LLM setup](DEVELOPMENT.md#optional-local-llm-drafting)
 
-This isolated candidate uses web port 8091 and its own `/data/sparlatorium-blood` bind mount. Configure speech endpoints for your own host; the provided [example](providers.example.json) is not a built-in engine list. Keep the app on a trusted LAN or behind TLS and access protection. Persist `/data` for projects and recordings.
+The standard deployment uses web port 8090 and the `/data/sparlatorium` bind mount. Configure speech endpoints for your own host; the provided [example](providers.example.json) is not a built-in engine list. Keep the app on a trusted LAN or behind TLS and access protection. Persist `/data` for projects and recordings.
 
 ## Architecture and project status
 
-React + TypeScript + Vite frontend, served by a single native Blood 0.0.30 backend. Blood handles HTTP, OpenAI/Wyoming transport, SQLite, WAV normalization/mixing, recording and project persistence, and optional LLM drafting. Node and Python are build/test tools only; the Debian runtime contains no Node, Python, FFmpeg or Blood compiler. The Blood experiment passed live transport tests on all three original Phonon instances. The optional local LLM draft flow has automated mock integration coverage; real LLM deployments still require a smoke test.
+React + TypeScript + Vite frontend, served by a single native Blood 0.0.30 backend. Blood handles HTTP, OpenAI/Wyoming transport, SQLite, WAV normalization/mixing, recording and project persistence, and optional LLM drafting. Node and Python are build/test tools only; the Debian runtime contains no Node, Python, FFmpeg or Blood compiler. The Blood experiment passed live transport tests on all three original Phonon instances. Optional local LLM drafting has mock integration coverage; validate each real LLM endpoint and model in its own deployment.
 
-[Technical design and roadmap](DESIGN.md) · [Development and verification](DEVELOPMENT.md) · [Blood experiment](experiments/blood-poc/README.md) · [Native-backend compatibility gate](backend/README.md)
+[Technical design and roadmap](DESIGN.md) · [Development and verification](DEVELOPMENT.md) · [Native backend and verification](backend/README.md)
 
-Development preview, not a stable release. Comparison Lab, advanced timeline, automatic language detection for arbitrary text, native Phonon inference, further export formats, remain planned. The Blood-only server is a testing candidate, not an upstream or production release.
+Development preview, not a stable release. Comparison Lab, advanced timeline, automatic language detection for arbitrary text, native Phonon inference, and further export formats remain planned. The native backend passed the Docker gates and the operator’s live acceptance test on 2027-01-02.
 
 ## License
 

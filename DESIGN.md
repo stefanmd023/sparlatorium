@@ -1,7 +1,7 @@
 # Sparlatorium — Technical Design
 
 **Status:** Active development preview. Implemented capabilities and remaining roadmap are distinguished below.  
-**Date:** 2027-01-02 (Blood migration candidate)
+**Date:** 2027-01-02 (native Blood backend)
 
 ## 1. Goals and principles
 
@@ -101,7 +101,7 @@ flowchart TD
 
 Implemented stack and planned extensions:
 - React + TypeScript + Vite; responsive UI, browser WAV playback, voice auditions with bounded in-memory caching. Waveform/timeline visualization remains planned.
-- Blood 0.0.30 for the entire backend: native HTTP server, validation, discovery, SQLite, native audio processing, OpenAI/Wyoming protocol transport and optional local LLM requests. React remains a static browser client. The previous Node gateway remains on the original development branch.
+- Blood 0.0.30 for the entire backend: native HTTP server, validation, discovery, SQLite, native audio processing, OpenAI/Wyoming protocol transport and optional local LLM requests. React remains a static browser client. The previous Node gateway is retained only in Git history.
 - SQLite (Blood sql.sqlite) and filesystem WAV assets. Formal migrations/backup tooling remain future work; no mandatory Redis or external database.
 - Blood normalizes source audio to 24 kHz mono PCM WAV and concatenates mixes without invoking FFmpeg. Raw-source retention, loudness normalization, richer mixing and additional export formats are planned.
 - Multi-stage Docker build; frontend served by backend on same origin, optional separately built native worker.
@@ -234,15 +234,15 @@ Import versioned project ZIP/JSON with schema validation, safe filenames, asset 
 
 ## 10. Deployment and security
 
-One main Docker service, optional native worker in a Compose profile. Main service configurable LAN-published web port (8090 proposed), persistent bind mount or volume at /data, LAN or shared Docker network access, non-root execution, health check, configurable CPU/memory and job limits. Native worker stays on private container network, without a public port. Ready status must not require every configured provider online.
+One main Docker service, optional native worker in a Compose profile. Main service configurable LAN-published web port (8090 by default), persistent bind mount or volume at /data, LAN or shared Docker network access, non-root execution, health check, configurable CPU/memory and job limits. Native worker stays on private container network, without a public port. Ready status must not require every configured provider online.
 
 Target trusted home/LAN users. The optional local LLM is administrator-configured, accepts only the configured private IPv4 HTTP base URL, rejects redirects, bounds response size and runs with a server-side optional bearer credential. Do not expose unauthenticated inference or application publicly. Provide optional access protection suitable for reverse proxy deployment; protect configuration and generation endpoints from unauthorized clients. Backend proxies only registered administrator-configured upstream endpoints, not arbitrary request URLs. Constrain schemes, host/port, redirect and DNS behavior; guard against cloud metadata/file access and unrelated credentials while allowing deliberate LAN endpoints. Keep credentials server-side with restrictive permissions or environment/secret-file references; redact logs. Same-origin APIs and appropriate CSRF protection for state changes. Validate uploads/downloads and archives; bound resource use. No telemetry or mandatory external internet.
 
-Review dependency licensing before distribution, especially FFmpeg build flags, native runtime and optional model assets. Do not redistribute restricted/gated models merely because they are locally mounted.
+Review dependency licensing before distribution, especially native runtime dependencies and optional model assets. Do not redistribute restricted/gated models merely because they are locally mounted.
 
 ## 11. Implementation sequence and acceptance gates
 
-**Current status:** M1 core playground and M2 HTTP/Wyoming discovery/synthesis are implemented and have passed live Phonon protocol probes. M3 basic dialogue/project/WAV workflow and constrained LLM drafting are implemented; the native browser/real local LLM integration still needs live smoke tests. Comparison lab, favorites, arbitrary text routing, advanced timeline, native model worker and portable exports remain planned. M5 development Docker CI/GHCR publishing is working; production hardening and tagged releases remain open.
+**Current status:** M1 core playground and M2 HTTP/Wyoming discovery/synthesis are implemented and have passed live Phonon protocol probes. M3 basic dialogue/project/WAV workflow and constrained LLM drafting are implemented; the native application passed operator-reported live acceptance; individual real LLM models should still be smoke-tested. Comparison lab, favorites, arbitrary text routing, advanced timeline, native model worker and portable exports remain planned. M5 development Docker CI/GHCR publishing is working; production hardening and tagged releases remain open.
 
 Documentation-first. Each milestone delivers tested functionality and does not advertise unimplemented options.
 

@@ -12,7 +12,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function ready(url){for(let i=0;i<80;i++){try{const r=await fetch(url);if(r.ok)return;}catch{}await sleep(100)}throw Error('server not ready '+url)}
 const stop=async child=>{if(child.exitCode===null&&child.signalCode===null){child.kill('SIGTERM');await once(child,'exit');}};
 const data=await fs.mkdtemp(join(tmpdir(),'sparlatorium-test-'));
-const mockFile=process.env.MOCK_FILE||resolve('../experiments/blood-poc/mock_services.py');
+const mockFile=process.env.MOCK_FILE||resolve('../backend/tests/mock_services.py');
 const binary=process.env.STUDIO_BINARY||'sparlatorium-blood';
 const config=[{id:'fixture',name:'Fixture',kind:'phonon',openai:'http://127.0.0.1:18765/v1',wyoming:'127.0.0.1:18766',manualVoices:['default']}];
 const port=18767;
