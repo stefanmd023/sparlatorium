@@ -1,0 +1,185 @@
+/// Phase 1 compatibility contract. This listener is loopback-only, never shipped as the studio API.
+namespace poc.compat
+
+@derive(std.Json)
+struct Draft { text: str, language: str }
+
+@derive(std.Json)
+struct DraftMessage { content: str }
+@derive(std.Json)
+struct DraftChoice { message: DraftMessage }
+@derive(std.Json)
+struct DraftResponse { choices: Vec<DraftChoice> }
+
+fn upstream() -> Draft needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { http.ClientError, http.InvalidHeader, std.Malformed, std.json.Bad } {
+    let req = http.ClientRequest.post("http://127.0.0.1:18767/v1/chat/completions")
+        .with_bearer("fixture-token")?.with_json_body(r#"{"model":"fixture","messages":[{"role":"user","content":"test"}]}"#)
+    let stream = http.HttpStream.open(req, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(128 * 1024) })?
+    defer http.HttpStream.close(move stream)
+    assert stream.status() == 200
+    let bytes = stream.read_all_bytes()?
+    let decoded = std.json.decode<DraftResponse>(std.bytes.to_str(bytes)?)?
+    assert decoded.choices.len() == 1
+    std.json.decode<Draft>(decoded.choices[0].message.content)?
+}
+
+priv layer CompatWorker: http.WorkerHandler needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 2u32 {
+            let response = try {
+                let draft = provide { http.TlsNone } { upstream()? }
+                http.Response.json(200, draft)
+            } catch { _ => http.Response.status(502) }
+            http.Outcome.Reply(move response)
+        } else {
+            let response = try {
+                let input = req.json<Draft>()?
+                http.Response.json(200, input)
+            } catch { http.Answered { answer } => answer }
+            http.Outcome.Reply(move response)
+        }
+    }
+}
+
+priv layer CompatExchange: http.Exchange needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/health", 1u32, http.BodyPlan.Discard)?
+        b.add_with_plan(.Post, "/draft", 2u32, http.BodyPlan.Worker { max_bytes: .Some(1024) })?
+        b.add_with_plan(.Post, "/echo", 3u32, http.BodyPlan.Worker { max_bytes: .Some(1024) })?
+        b.add(.Get, "/assets/{name}", 4u32)?
+    }
+    // Fixture-only header checks: validate that the reactor gate runs before worker dispatch.
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if (req.header("Host") ?? "") != "127.0.0.1:18768" {
+            return .Reply(http.Response.status(403))
+        }
+        if meta.route_id == 2u32 || meta.route_id == 3u32 {
+            if (req.header("Authorization") ?? "") != "Basic Zml4dHVyZTp0ZXN0" {
+                return .Reply(http.Response.status(401).with_header("WWW-Authenticate", "Basic realm=fixture"))
+            }
+            if (req.header("X-Sparlatorium") ?? "") != "1" || (req.header("Origin") ?? "http://127.0.0.1:18768") != "http://127.0.0.1:18768" {
+                return .Reply(http.Response.status(403))
+            }
+        }
+        .Proceed
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 1u32 {
+            http.Outcome.Reply(http.Response.text(200, "ok"))
+        } else if meta.route_id == 4u32 {
+            let name = req.param(0) ?? ""
+            let response = http.serve_file(std.path.OsPath.from_str("assets"), name, req)
+            http.Outcome.Reply(move response)
+        } else {
+            http.Outcome.Reply(http.Response.status(404))
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, http.ClientError, std.tasks.Cancelled } {
+    provide { std.sys.Host } {
+        if std.sys.Env.arg(0) == .Some("cancel") {
+            provide { std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } { cancellation()? }
+            return
+        }
+        let signals = std.sys.Signals.open([.Term, .Int])?
+        defer { let _ = try signals.close() }
+        provide { std.tasks.PoolTasks, http.DnsLookup, http.SseHub.None, CompatWorker } {
+            let pool = http.WorkerPool.new(http.WorkerConfig { workers: 2, offload: http.OffloadOptions { max_in_flight: 2 } })?
+            defer pool.release()
+            let (srv, handle) = http.BoundServer.bind(http.ServerConfig { port: 18768, addr: http.LOOPBACK, config: http.Config { max_body: 1024 }, drain_ms: 1000 })?
+            defer handle.release()
+            scope {
+                let workers = fork { pool.run() }
+                defer pool.close()
+                let ok: bool = provide { http.WorkerLane.FromPool(pool), http.PipeLane.None, http.Ticker.None, CompatExchange } {
+                    try { srv.run_on_signals(signals)?; true } catch {
+                        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("HTTP server I/O error: $kind"); false },
+                        _ => { std.sys.Stdio.eprintln("HTTP route conflict"); false },
+                    }
+                }
+                pool.close()
+                workers.join_ok()
+                assert ok
+            }
+        }
+    }
+}
+
+fn cancellation() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks, std.sys.Stdio } fails { http.ClientError, std.tasks.Cancelled, std.sys.IoError } {
+        let start = std.perf.now_ns()
+        let result: bool = scope { race {
+            {
+                let stream = http.HttpStream.open(http.ClientRequest.get("http://127.0.0.1:18767/slow"), http.StreamConfig { allow_http: true, allow_private_ips: true })?
+                defer http.HttpStream.close(move stream)
+                let _ = stream.next_chunk()?
+                false
+            },
+            { std.tasks.sleep(std.time.millis(250))?; true },
+        } }
+        assert result
+        assert (std.perf.now_ns() - start) < 2000000000
+        std.sys.Stdio.write_out("PASS bounded cancellation of blocked HTTP stream\n")?
+}
+
+test "native WAV preserves signed mono PCM bytes and concatenation" {
+    let samples: Vec<i16> = [-32768i16, -1000i16, 0i16, 1000i16, 32767i16]
+    let joined: Vec<i16> = []
+    for _ in 0..2 { for s in samples { joined.push(s) } }
+    let wav = audio.encode_wav_pcm16(joined, 24000u32, 1u16)?
+    assert wav.len() == 64
+    assert wav[44] == 0u8 && wav[45] == 128u8
+    assert wav[52] == 255u8 && wav[53] == 127u8
+    assert wav[44..54] == wav[54..64]
+    let decoded = audio.decode_wav_mono(wav)?
+    assert decoded.sample_rate == 24000u32
+    assert decoded.source_channels == 1u16
+    assert decoded.samples.len() == 10
+}
+
+test "native resampler drains exact sample count" {
+    let input: Vec<f32> = Vec.filled(2400, 0.125f32)
+    let output: Vec<f32> = Vec.filled(5000, 0.0f32)
+    let r = audio.MonoResampler.new(24000u32, 48000u32)
+    let count = r.process(input, mut output)
+    assert count.consumed == input.len()
+    let tail = r.flush(mut output[count.written..output.len()])
+    assert count.written + tail == 4800
+    assert output[2400] > 0.12f32 && output[2400] < 0.13f32
+}
+
+test "native FLAC lossless round trip and bounded decoding" {
+    let pcm: Vec<u8> = [0u8, 128u8, 0u8, 0u8, 255u8, 127u8]
+    let fmt = flac.Format { sample_rate: 24000u32, channels: 1u8, bits_per_sample: 16u8 }
+    let encoded = flac.encode(fmt, pcm)?
+    let decoded = flac.decode(encoded, 1024)?
+    assert decoded.format == fmt
+    assert decoded.pcm_le == pcm
+    assert (try flac.decode(encoded, 2)).is_err()
+}
+
+test "SQLite failed transaction rolls back without deleting committed row" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE takes(id TEXT PRIMARY KEY, meta TEXT); INSERT INTO takes VALUES('keep','{}');")?
+        let failed = try sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let _ = tx.exec(sql"DELETE FROM takes")?
+            let _ = tx.exec(sql"INSERT INTO takes VALUES('duplicate','{}')")?
+            tx.exec(sql"INSERT INTO takes VALUES('duplicate','{}')")?
+        })
+        assert failed.is_err()
+        assert sql"SELECT count(*) FROM takes WHERE id='keep'".scalar<i64>()? == 1
+    }
+}
+
+
+test "native child process time budget interrupts slow converter" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.argv_command(["sleep", "5"])
+        std.sys.timeout(mut cmd, 250000000)
+        let start = std.perf.now_ns()
+        let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        assert result.is_none()
+        let elapsed = std.perf.now_ns() - start
+        assert elapsed >= 100000000 && elapsed < 2000000000
+    }
+}

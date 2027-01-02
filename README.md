@@ -24,9 +24,9 @@ The default web port is 8090. Configure speech endpoints for your own host; the 
 
 ## Architecture and project status
 
-React + TypeScript + Vite frontend; Node 24 web gateway and SQLite; Blood 0.0.27 for real HTTP and Wyoming speech transport; FFmpeg for WAV and sequential mixdown. The Blood experiment passed live transport tests on all three original Phonon instances. The optional local LLM draft flow has automated mock integration coverage; real LLM deployments still require a smoke test.
+React + TypeScript + Vite frontend; Node 24 web gateway and SQLite; Blood 0.0.30 for real HTTP and Wyoming speech transport (experimental migration branch); FFmpeg for WAV and sequential mixdown. The Blood experiment passed live transport tests on all three original Phonon instances. The optional local LLM draft flow has automated mock integration coverage; real LLM deployments still require a smoke test.
 
-[Technical design and roadmap](DESIGN.md) · [Development and verification](DEVELOPMENT.md) · [Blood experiment](experiments/blood-poc/README.md)
+[Technical design and roadmap](DESIGN.md) · [Development and verification](DEVELOPMENT.md) · [Blood experiment](experiments/blood-poc/README.md) · [Native-backend compatibility gate](backend/README.md)
 
 Development preview, not a stable release. Comparison Lab, advanced timeline, automatic language detection for arbitrary text, native Phonon inference, further export formats, and full native Blood server evaluation remain planned.
 

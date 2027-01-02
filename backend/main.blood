@@ -1,0 +1,68 @@
+namespace poc
+
+@derive(sql.Row)
+struct Record { name: str }
+
+pub fn main() fails { http.ClientError, std.sys.IoError, std.sys.Nonzero, sql.Error, std.Malformed } {
+    provide { std.sys.Host, http.TlsNone, http.DnsLookup } {
+        let req = http.ClientRequest.post("http://127.0.0.1:18765/v1/audio/speech")
+            .with_json_body(r#"{"input":"test","voice":"default","response_format":"pcm"}"#)
+        let stream = http.HttpStream.open(req, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(1024 * 1024) })?
+        defer http.HttpStream.close(move stream)
+        assert stream.status() == 200
+        let body = std.bytes.Bytes.new()
+        let chunks: u64 = 0
+        while !stream.is_done() {
+            let .Some(chunk) = stream.next_chunk()? else { break }
+            body.push_bytes(chunk)
+            chunks += 1
+        }
+        assert body.len() == 4800
+        assert chunks >= 2
+        std.sys.Fs.write("fixture.pcm", std.bytes.Bytes.into_vec(move body))?
+        std.sys.Stdio.write_out("HTTP streamed $chunks chunks, 4800 bytes\n")?
+
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(18766), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "{\"type\":\"describe\"}\n")?
+        let received = std.bytes.Bytes.new()
+        while received.len() < 4096 {
+            if std.sys.Net.recv_upto(fd, mut received, 4096 - received.len())? == 0 { break }
+        }
+        assert received.to_str()?.contains("\"type\":\"info\"")
+        std.sys.Stdio.write_out("Wyoming describe round trip (TCP)\n")?
+
+        let cmd = std.sys.argv_command(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "fixture.pcm", "fixture.wav"])
+        let _ = std.sys.Process.run(cmd)?
+        std.sys.Stdio.write_out("FFmpeg converted PCM to WAV\n")?
+    }
+    provide { std.sys.Host, sql.sqlite.Open("fixture.sqlite", sql.sqlite.OpenOptions {}) } {
+        sql.exec_script("CREATE TABLE IF NOT EXISTS voices(name TEXT); DELETE FROM voices;")?
+        let _ = sql.exec("INSERT INTO voices(name) VALUES(?)", [sql.text("demo")])?
+    }
+    provide { std.sys.Host, sql.sqlite.Open("fixture.sqlite", sql.sqlite.OpenOptions {}) } {
+        let rows = sql.query_as<Record>("SELECT name FROM voices", [])?
+        assert rows.len() == 1 && rows[0].name == "demo"
+        std.sys.Stdio.write_out("SQLite persisted a voice across reopen\n")?
+    }
+}
+
+test "deterministic race cancels slower task" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let winner: u64 = race {
+            { std.tasks.sleep(std.time.millis(5))?; 1 },
+            { std.tasks.sleep(std.time.millis(100))?; 2 },
+        }
+        assert winner == 1
+    }
+}
+
+test "native tasks cancel slower task" {
+    provide { std.tasks.PoolTasks } {
+        let winner: u64 = race {
+            { std.tasks.sleep(std.time.millis(20))?; 1 },
+            { std.tasks.sleep(std.time.millis(500))?; 2 },
+        }
+        assert winner == 1
+    }
+}

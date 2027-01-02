@@ -69,4 +69,5 @@ for name, (http_port, wy_port) in ports.items():
 for r in results:
     print(f"{'PASS' if r['ok'] else 'FAIL'} {r['test']}{' (experimental)' if not r['baseline'] else ''}")
 print(f"Outputs: {root}", flush=True)
-raise SystemExit(1 if any(not r["ok"] and r["baseline"] for r in results) else 0)
+strict = os.environ.get("PROBE_STRICT") == "1"
+raise SystemExit(1 if any(not r["ok"] and (strict or r["baseline"]) for r in results) else 0)

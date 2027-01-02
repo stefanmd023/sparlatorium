@@ -1,0 +1,25 @@
+name: Blood backend compatibility gate
+on:
+  push:
+    branches: [experiment/blood-backend]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sparlatorium-blood-backend-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compatibility:
+    if: github.ref == 'refs/heads/experiment/blood-backend'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build native Blood compatibility image
+        run: docker build --target compatibility -t sparlatorium-blood-compat .
+      - name: Run compatibility gate (loopback only)
+        run: docker run --rm --network none sparlatorium-blood-compat
+      - name: Build existing web gateway against upgraded Blood transport
+        run: docker build --target test -t sparlatorium-blood-gateway-test .
+      - name: Run existing application regression tests
+        run: docker run --rm --network none sparlatorium-blood-gateway-test

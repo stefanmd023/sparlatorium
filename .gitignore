@@ -2,3 +2,6 @@ app/node_modules/
 app/dist/
 .env
 data/
+backend/tests/__pycache__/
+backend/.blood/
+backend/fixture.*
